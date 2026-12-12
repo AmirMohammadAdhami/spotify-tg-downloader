@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import os
 import re
 import shutil
 import subprocess
@@ -144,6 +145,16 @@ def _pick_best_candidate(entries: list[dict[str, Any]], item: TrackItem) -> dict
     return best_entry
 
 
+def _apply_pot_provider_opts(ydl_opts: dict[str, Any]) -> dict[str, Any]:
+    """Attach bgutil HTTP PO Token provider URL when configured (e.g., inside Docker Compose)."""
+    pot_url = os.environ.get("POT_PROVIDER_URL", "").strip()
+    if pot_url:
+        extractor_args = dict(ydl_opts.get("extractor_args") or {})
+        extractor_args["youtubepot-bgutilhttp"] = {"base_url": [pot_url]}
+        ydl_opts["extractor_args"] = extractor_args
+    return ydl_opts
+
+
 def _search_youtube(item: TrackItem, cookies_path: Path | None) -> dict[str, Any]:
     """Search YouTube via yt-dlp without downloading and pick best candidate."""
     artists_clean = _clean_query_text(item.artist_names)
@@ -156,15 +167,17 @@ def _search_youtube(item: TrackItem, cookies_path: Path | None) -> dict[str, Any
         if q2 not in queries:
             queries.append(q2)
 
-    ydl_opts: dict[str, Any] = {
-        "quiet": True,
-        "no_warnings": True,
-        "extract_flat": "in_playlist",
-        "skip_download": True,
-        "noplaylist": True,
-        "socket_timeout": 25,
-        "sleep_requests": 0.5,
-    }
+    ydl_opts: dict[str, Any] = _apply_pot_provider_opts(
+        {
+            "quiet": True,
+            "no_warnings": True,
+            "extract_flat": "in_playlist",
+            "skip_download": True,
+            "noplaylist": True,
+            "socket_timeout": 25,
+            "sleep_requests": 0.5,
+        }
+    )
     if cookies_path and cookies_path.exists():
         ydl_opts["cookiefile"] = str(cookies_path)
 
@@ -343,25 +356,27 @@ def download_and_prepare_track(
         matched_title = str(candidate.get("title") or item.track_name)
         stem = "audio"
 
-        ydl_opts: dict[str, Any] = {
-            "format": "bestaudio/best",
-            "outtmpl": str(work_dir / f"{stem}.%(ext)s"),
-            "noplaylist": True,
-            "writethumbnail": True,
-            "quiet": True,
-            "no_warnings": True,
-            "retries": 3,
-            "fragment_retries": 3,
-            "socket_timeout": 30,
-            "sleep_requests": 0.5,
-            "postprocessors": [
-                {
-                    "key": "FFmpegExtractAudio",
-                    "preferredcodec": "mp3",
-                    "preferredquality": str(bitrate),
-                }
-            ],
-        }
+        ydl_opts: dict[str, Any] = _apply_pot_provider_opts(
+            {
+                "format": "bestaudio/best",
+                "outtmpl": str(work_dir / f"{stem}.%(ext)s"),
+                "noplaylist": True,
+                "writethumbnail": True,
+                "quiet": True,
+                "no_warnings": True,
+                "retries": 3,
+                "fragment_retries": 3,
+                "socket_timeout": 30,
+                "sleep_requests": 0.5,
+                "postprocessors": [
+                    {
+                        "key": "FFmpegExtractAudio",
+                        "preferredcodec": "mp3",
+                        "preferredquality": str(bitrate),
+                    }
+                ],
+            }
+        )
         if dl_cookies and dl_cookies.exists():
             ydl_opts["cookiefile"] = str(dl_cookies)
 

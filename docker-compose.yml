@@ -1,8 +1,16 @@
 services:
+  bgutil-provider:
+    image: brainicism/bgutil-ytdlp-pot-provider:2.0.2
+    container_name: spotify-bgutil-provider
+    restart: unless-stopped
+    init: true
+
   spotify-tg:
     build: .
     container_name: spotify-tg-downloader
     restart: unless-stopped
+    depends_on:
+      - bgutil-provider
     ports:
       - "${APP_PORT:-8000}:8000"
     env_file:
@@ -10,6 +18,7 @@ services:
     environment:
       DATA_DIR: /app/data
       TEMP_DIR: /tmp/spotify_tg_dl
+      POT_PROVIDER_URL: http://bgutil-provider:4416
     volumes:
       - ./data:/app/data
       # Optional: mount a CSV directly if you don't want to upload via Web UI:

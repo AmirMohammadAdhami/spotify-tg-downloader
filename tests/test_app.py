@@ -615,3 +615,31 @@ def test_downloader_isolates_master_cookies_file(tmp_path: Path):
     assert len(observed_cookiefiles) == 2
     assert all(p != master_cookies for p in observed_cookiefiles)
     assert master_cookies.read_text(encoding="utf-8") == original_content
+
+
+def test_pot_provider_env_wired_into_ydl_opts_and_config(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.setenv("POT_PROVIDER_URL", "http://bgutil-provider:4416")
+    monkeypatch.setenv("ADMIN_PASSWORD", "secret")
+
+    from app.downloader import _apply_pot_provider_opts
+
+    opts = _apply_pot_provider_opts({"quiet": True})
+    assert opts["extractor_args"]["youtubepot-bgutilhttp"]["base_url"] == [
+        "http://bgutil-provider:4416"
+    ]
+
+    cfg = ConfigManager(data_dir=tmp_path / "data", temp_dir=tmp_path / "tmp")
+    db = StateDB(cfg.db_path)
+    worker = JobWorker(cfg, db)
+    app = create_app(config_manager=cfg, db=db, worker=worker)
+    client = TestClient(app)
+    assert client.post("/api/login", json={"password": "secret"}).status_code == 200
+
+    with patch("app.main.httpx.get", return_value=httpx.Response(200, json={"version": "2.0.2"})):
+        r = client.get("/api/config")
+        assert r.status_code == 200
+        assert r.json()["pot_provider_configured"] is True
+        assert r.json()["pot_provider_ok"] is True
+    db.close()

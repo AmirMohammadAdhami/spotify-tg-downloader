@@ -257,6 +257,7 @@
         <span class="brand-dot"></span>
         <h1>Spotify → Telegram Downloader</h1>
         <span id="jobStateBadge" class="badge">آماده</span>
+        <span id="potBadge" class="badge hidden">PO Token</span>
       </div>
       <div class="btn-row">
         <span id="defaultPwWarn" class="badge hidden" style="color: #fcd34d; border-color: rgba(245,158,11,0.4);">
@@ -556,6 +557,20 @@
       if (cfg.is_default_password) $("defaultPwWarn").classList.remove("hidden");
       else $("defaultPwWarn").classList.add("hidden");
 
+      const potBadge = $("potBadge");
+      if (cfg.pot_provider_configured) {
+        potBadge.classList.remove("hidden");
+        if (cfg.pot_provider_ok) {
+          potBadge.textContent = "PO Token: ✅ فعال";
+          potBadge.className = "badge running";
+        } else {
+          potBadge.textContent = "PO Token: ⚠️ در دسترس نیست";
+          potBadge.className = "badge paused";
+        }
+      } else {
+        potBadge.classList.add("hidden");
+      }
+
       $("tokenStatus").textContent = cfg.has_bot_token ? `(ذخیره شده: ${cfg.bot_token_masked})` : "(تنظیم نشده)";
       $("mainChannelInput").value = cfg.main_channel_id || "";
       $("largeChannelInput").value = cfg.large_channel_id || "";
@@ -578,7 +593,7 @@
         $("cookiesInfo").textContent = "فایل cookies.txt روی سرور موجود است.";
         $("deleteCookiesBtn").classList.remove("hidden");
       } else {
-        $("cookiesInfo").textContent = "آپلود نشده (برای جلوگیری از محدودیت یوتیوب روی سرور توصیه می‌شود)";
+        $("cookiesInfo").textContent = "آپلود نشده (ترجیحاً از پنجره Incognito بگیرید و سریع پنجره را ببندید)";
         $("deleteCookiesBtn").classList.add("hidden");
       }
     }

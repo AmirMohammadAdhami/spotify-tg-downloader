@@ -13,6 +13,7 @@ from typing import Any
 
 from fastapi import Depends, FastAPI, File, HTTPException, Query, Request, Response, UploadFile
 from fastapi.responses import HTMLResponse, JSONResponse
+import httpx
 from pydantic import BaseModel, Field
 
 from app.config import ConfigManager
@@ -167,6 +168,17 @@ def create_app(
         data["csv_total_tracks"] = _csv_count()
         data["seed_csv_available"] = _seed_csv_path() is not None
         data["is_default_password"] = cfg.is_default_password()
+
+        pot_url = os.environ.get("POT_PROVIDER_URL", "").strip()
+        pot_ok = False
+        if pot_url:
+            try:
+                r = httpx.get(f"{pot_url.rstrip('/')}/ping", timeout=1.0)
+                pot_ok = r.status_code == 200
+            except Exception:
+                pot_ok = False
+        data["pot_provider_configured"] = bool(pot_url)
+        data["pot_provider_ok"] = pot_ok
         return data
 
     @app.post("/api/config", dependencies=[Depends(require_auth)])
