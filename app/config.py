@@ -1,0 +1,208 @@
+"""Configuration and persistent settings management."""
+
+from __future__ import annotations
+
+import json
+import os
+import secrets
+import tempfile
+import threading
+from dataclasses import asdict, dataclass
+from pathlib import Path
+
+
+DEFAULT_DATA_DIR = Path(os.environ.get("DATA_DIR", "./data")).resolve()
+DEFAULT_TEMP_DIR = Path(
+    os.environ.get("TEMP_DIR", str(Path(tempfile.gettempdir()) / "spotify_tg_dl"))
+).resolve()
+
+
+@dataclass
+class AppSettings:
+    """User-editable settings persisted in data/config.json."""
+
+    telegram_bot_token: str = ""
+    main_channel_id: str = ""
+    large_channel_id: str = ""
+    audio_bitrate: str = "320"
+    delay_seconds: float = 3.5
+    size_threshold_mb: float = 20.0
+    cookies_enabled: bool = True
+    csv_filename: str = ""
+
+    def to_public_dict(self, cookies_exists: bool, csv_exists: bool) -> dict:
+        """Return settings safe to expose to the frontend UI."""
+        token = self.telegram_bot_token.strip()
+        if len(token) > 10:
+            masked = f"{token[:6]}...{token[-4:]}"
+        elif token:
+            masked = "***"
+        else:
+            masked = ""
+
+        return {
+            "has_bot_token": bool(token),
+            "bot_token_masked": masked,
+            "main_channel_id": self.main_channel_id,
+            "large_channel_id": self.large_channel_id,
+            "audio_bitrate": self.audio_bitrate,
+            "delay_seconds": self.delay_seconds,
+            "size_threshold_mb": self.size_threshold_mb,
+            "cookies_enabled": self.cookies_enabled,
+            "cookies_exists": cookies_exists,
+            "csv_filename": self.csv_filename,
+            "csv_exists": csv_exists,
+        }
+
+
+class ConfigManager:
+    """Thread-safe configuration loader/saver backed by JSON and env defaults."""
+
+    VALID_BITRATES = {"128", "192", "320"}
+
+    def __init__(self, data_dir: Path | None = None, temp_dir: Path | None = None) -> None:
+        self.data_dir = (data_dir or DEFAULT_DATA_DIR).resolve()
+        self.temp_dir = (temp_dir or DEFAULT_TEMP_DIR).resolve()
+        self.data_dir.mkdir(parents=True, exist_ok=True)
+        self.temp_dir.mkdir(parents=True, exist_ok=True)
+
+        self.config_path = self.data_dir / "config.json"
+        self.db_path = self.data_dir / "state.db"
+        self.csv_path = self.data_dir / "current.csv"
+        self.cookies_path = self.data_dir / "cookies.txt"
+        self.secret_path = self.data_dir / ".session_secret"
+
+        self._lock = threading.Lock()
+        self._settings = self._load()
+
+    def _env_defaults(self) -> AppSettings:
+        bitrate = os.environ.get("AUDIO_BITRATE", "320").strip()
+        if bitrate not in self.VALID_BITRATES:
+            bitrate = "320"
+        try:
+            delay = float(os.environ.get("DELAY_SECONDS", "3.5"))
+        except ValueError:
+            delay = 3.5
+        try:
+            threshold = float(os.environ.get("SIZE_THRESHOLD_MB", "20.0"))
+        except ValueError:
+            threshold = 20.0
+
+        return AppSettings(
+            telegram_bot_token=os.environ.get("TELEGRAM_BOT_TOKEN", "").strip(),
+            main_channel_id=os.environ.get("MAIN_CHANNEL_ID", "").strip(),
+            large_channel_id=os.environ.get("LARGE_CHANNEL_ID", "").strip(),
+            audio_bitrate=bitrate,
+            delay_seconds=max(0.5, min(60.0, delay)),
+            size_threshold_mb=max(1.0, min(48.0, threshold)),
+            cookies_enabled=True,
+            csv_filename="",
+        )
+
+    def _load(self) -> AppSettings:
+        defaults = self._env_defaults()
+        if not self.config_path.exists():
+            return defaults
+        try:
+            raw = json.loads(self.config_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            return defaults
+
+        bitrate = str(raw.get("audio_bitrate", defaults.audio_bitrate)).strip()
+        if bitrate not in self.VALID_BITRATES:
+            bitrate = defaults.audio_bitrate
+
+        try:
+            delay = float(raw.get("delay_seconds", defaults.delay_seconds))
+        except (TypeError, ValueError):
+            delay = defaults.delay_seconds
+
+        try:
+            threshold = float(raw.get("size_threshold_mb", defaults.size_threshold_mb))
+        except (TypeError, ValueError):
+            threshold = defaults.size_threshold_mb
+
+        return AppSettings(
+            telegram_bot_token=str(
+                raw.get("telegram_bot_token") or defaults.telegram_bot_token
+            ).strip(),
+            main_channel_id=str(
+                raw.get("main_channel_id") if raw.get("main_channel_id") is not None else defaults.main_channel_id
+            ).strip(),
+            large_channel_id=str(
+                raw.get("large_channel_id") if raw.get("large_channel_id") is not None else defaults.large_channel_id
+            ).strip(),
+            audio_bitrate=bitrate,
+            delay_seconds=max(0.5, min(60.0, delay)),
+            size_threshold_mb=max(1.0, min(48.0, threshold)),
+            cookies_enabled=bool(raw.get("cookies_enabled", defaults.cookies_enabled)),
+            csv_filename=str(raw.get("csv_filename", "")).strip(),
+        )
+
+    def get_settings(self) -> AppSettings:
+        with self._lock:
+            return AppSettings(**asdict(self._settings))
+
+    def update_settings(self, **updates: object) -> AppSettings:
+        with self._lock:
+            current = asdict(self._settings)
+            if "telegram_bot_token" in updates:
+                token = str(updates["telegram_bot_token"] or "").strip()
+                if token:
+                    current["telegram_bot_token"] = token
+            if updates.get("clear_bot_token"):
+                current["telegram_bot_token"] = ""
+            if "main_channel_id" in updates and updates["main_channel_id"] is not None:
+                current["main_channel_id"] = str(updates["main_channel_id"]).strip()
+            if "large_channel_id" in updates and updates["large_channel_id"] is not None:
+                current["large_channel_id"] = str(updates["large_channel_id"]).strip()
+            if "audio_bitrate" in updates and updates["audio_bitrate"] is not None:
+                br = str(updates["audio_bitrate"]).strip()
+                if br in self.VALID_BITRATES:
+                    current["audio_bitrate"] = br
+            if "delay_seconds" in updates and updates["delay_seconds"] is not None:
+                try:
+                    current["delay_seconds"] = max(0.5, min(60.0, float(updates["delay_seconds"])))
+                except (TypeError, ValueError):
+                    pass
+            if "size_threshold_mb" in updates and updates["size_threshold_mb"] is not None:
+                try:
+                    current["size_threshold_mb"] = max(
+                        1.0, min(48.0, float(updates["size_threshold_mb"]))
+                    )
+                except (TypeError, ValueError):
+                    pass
+            if "cookies_enabled" in updates and updates["cookies_enabled"] is not None:
+                current["cookies_enabled"] = bool(updates["cookies_enabled"])
+            if "csv_filename" in updates and updates["csv_filename"] is not None:
+                current["csv_filename"] = str(updates["csv_filename"]).strip()
+
+            self._settings = AppSettings(**current)
+            self.config_path.write_text(
+                json.dumps(current, indent=2, ensure_ascii=False), encoding="utf-8"
+            )
+            return AppSettings(**current)
+
+    def get_admin_password(self) -> str:
+        return os.environ.get("ADMIN_PASSWORD", "changeme").strip()
+
+    def is_default_password(self) -> bool:
+        return self.get_admin_password() == "changeme"
+
+    def get_session_secret(self) -> str:
+        env_secret = os.environ.get("SESSION_SECRET", "").strip()
+        if env_secret:
+            return env_secret
+        if self.secret_path.exists():
+            saved = self.secret_path.read_text(encoding="utf-8").strip()
+            if saved:
+                return saved
+        generated = secrets.token_hex(32)
+        self.secret_path.write_text(generated, encoding="utf-8")
+        return generated
+
+    def active_cookies_path(self) -> Path | None:
+        settings = self.get_settings()
+        if settings.cookies_enabled and self.cookies_path.exists():
+            return self.cookies_path
+        return None

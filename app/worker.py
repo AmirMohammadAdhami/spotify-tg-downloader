@@ -1,0 +1,335 @@
+"""Background download & Telegram upload job manager."""
+
+from __future__ import annotations
+
+import threading
+import time
+from dataclasses import dataclass
+from typing import Callable
+
+from app.config import ConfigManager
+from app.csv_parser import TrackItem, filter_tracks, parse_csv_file
+from app.db import StateDB
+from app.downloader import DownloadedAudio, DownloadError, download_and_prepare_track
+from app.telegram_sender import (
+    TelegramConfigError,
+    TelegramSendError,
+    _sleep_interruptible,
+    send_audio_to_telegram,
+)
+
+
+@dataclass
+class JobFilterOptions:
+    """Selection filters for a run."""
+
+    start_row: int | None = None
+    end_row: int | None = None
+    limit: int | None = None
+    search: str = ""
+    skip_sent: bool = True
+    mode: str = "csv"  # "csv" or "retry_failed"
+
+
+DownloaderFn = Callable[..., DownloadedAudio]
+SenderFn = Callable[..., object]
+
+
+class JobWorker:
+    """Coordinates background track processing with pause, resume, stop, and progress reporting."""
+
+    def __init__(
+        self,
+        config: ConfigManager,
+        db: StateDB,
+        *,
+        downloader_fn: DownloaderFn = download_and_prepare_track,
+        sender_fn: SenderFn = send_audio_to_telegram,
+    ) -> None:
+        self.config = config
+        self.db = db
+        self._downloader_fn = downloader_fn
+        self._sender_fn = sender_fn
+
+        self._lock = threading.Lock()
+        self._thread: threading.Thread | None = None
+        self._stop_event = threading.Event()
+        self._pause_event = threading.Event()
+
+        self._state = "idle"  # idle | running | paused | stopping
+        self._mode = "csv"
+        self._total_selected = 0
+        self._matched_count = 0
+        self._skipped_count = 0
+        self._processed_count = 0
+        self._sent_main_count = 0
+        self._sent_large_count = 0
+        self._failed_count = 0
+        self._current_track = ""
+        self._current_step = ""
+        self._last_error = ""
+        self._started_at: float | None = None
+        self._paused_seconds = 0.0
+        self._pause_started_at: float | None = None
+
+    def _log(self, level: str, message: str) -> None:
+        self.db.add_log(level, message)
+
+    def start(self, options: JobFilterOptions) -> dict:
+        with self._lock:
+            if self._thread and self._thread.is_alive():
+                raise RuntimeError("A job is already running or paused.")
+
+            settings = self.config.get_settings()
+            if not settings.telegram_bot_token.strip():
+                raise ValueError("ابتدا Telegram Bot Token را در تنظیمات ذخیره کنید.")
+            if not settings.main_channel_id.strip():
+                raise ValueError("ابتدا آیدی چنل اصلی (Main Channel ID) را در تنظیمات ذخیره کنید.")
+
+            if options.mode == "retry_failed":
+                tracks = self.db.get_failed_track_items()
+                if not tracks:
+                    raise ValueError("هیچ آهنگ ناموفقی برای تلاش مجدد وجود ندارد.")
+                matched_count = len(tracks)
+                skipped_count = 0
+                if options.limit and options.limit > 0:
+                    tracks = tracks[: options.limit]
+            else:
+                if not self.config.csv_path.exists():
+                    raise ValueError("ابتدا فایل CSV اسپاتیفای را آپلود کنید.")
+                all_tracks = parse_csv_file(self.config.csv_path)
+                sent_uris = self.db.get_sent_uris() if options.skip_sent else set()
+                preview = filter_tracks(
+                    all_tracks,
+                    start_row=options.start_row,
+                    end_row=options.end_row,
+                    limit=options.limit,
+                    search=options.search,
+                    skip_uris=sent_uris,
+                )
+                tracks = preview.to_process
+                matched_count = preview.matched_range_search
+                skipped_count = preview.skipped_already_sent
+                if not tracks:
+                    raise ValueError("با فیلتر انتخاب‌شده هیچ آهنگ جدیدی برای ارسال وجود ندارد.")
+
+            self._stop_event.clear()
+            self._pause_event.clear()
+            self._state = "running"
+            self._mode = options.mode
+            self._total_selected = len(tracks)
+            self._matched_count = matched_count
+            self._skipped_count = skipped_count
+            self._processed_count = 0
+            self._sent_main_count = 0
+            self._sent_large_count = 0
+            self._failed_count = 0
+            self._current_track = ""
+            self._current_step = "در حال آماده‌سازی..."
+            self._last_error = ""
+            self._started_at = time.monotonic()
+            self._paused_seconds = 0.0
+            self._pause_started_at = None
+
+            self._thread = threading.Thread(
+                target=self._run_loop, args=(tracks,), daemon=True, name="spotify-tg-worker"
+            )
+            self._thread.start()
+
+        self._log(
+            "INFO",
+            f"شروع پردازش ({options.mode}): {len(tracks)} آهنگ در صف ارسال "
+            f"(رد شده قبلی: {skipped_count}).",
+        )
+        return self.get_status()
+
+    def pause(self) -> dict:
+        with self._lock:
+            if self._state == "running":
+                self._pause_event.set()
+                self._state = "paused"
+                self._pause_started_at = time.monotonic()
+                self._current_step = "متوقف موقت (Paused)"
+        self._log("WARNING", "پردازش به صورت موقت متوقف (Pause) شد.")
+        return self.get_status()
+
+    def resume(self) -> dict:
+        with self._lock:
+            if self._state == "paused":
+                if self._pause_started_at is not None:
+                    self._paused_seconds += time.monotonic() - self._pause_started_at
+                    self._pause_started_at = None
+                self._pause_event.clear()
+                self._state = "running"
+                self._current_step = "ادامه پردازش..."
+        self._log("INFO", "پردازش از ادامه از سر گرفته شد.")
+        return self.get_status()
+
+    def stop(self) -> dict:
+        with self._lock:
+            if self._state in ("running", "paused"):
+                self._stop_event.set()
+                self._pause_event.clear()
+                self._state = "stopping"
+                self._current_step = "در حال توقف..."
+        self._log("WARNING", "درخواست توقف کامل ارسال شد...")
+        return self.get_status()
+
+    def wait_until_idle(self, timeout: float = 10.0) -> None:
+        thread = self._thread
+        if thread and thread.is_alive():
+            thread.join(timeout=timeout)
+
+    def _wait_if_paused(self) -> bool:
+        """Block while paused; returns False if stopped."""
+        while self._pause_event.is_set():
+            if self._stop_event.is_set():
+                return False
+            time.sleep(0.25)
+        return not self._stop_event.is_set()
+
+    def _run_loop(self, tracks: list[TrackItem]) -> None:
+        try:
+            for idx, item in enumerate(tracks, start=1):
+                if not self._wait_if_paused():
+                    break
+                if self._stop_event.is_set():
+                    break
+
+                settings = self.config.get_settings()
+                cookies_path = self.config.active_cookies_path()
+                label = f"[#{item.row_number}] {item.artists_display} - {item.track_name}"
+
+                with self._lock:
+                    self._current_track = label
+                    self._current_step = f"در حال دانلود ({idx}/{len(tracks)})"
+
+                audio: DownloadedAudio | None = None
+                try:
+                    audio = self._downloader_fn(
+                        item,
+                        temp_root=self.config.temp_dir,
+                        bitrate=settings.audio_bitrate,
+                        cookies_path=cookies_path,
+                    )
+
+                    if self._stop_event.is_set():
+                        break
+                    if not self._wait_if_paused():
+                        break
+
+                    size_mb = audio.file_size_bytes / (1024 * 1024)
+                    target_name = (
+                        "چنل >۲۰MB"
+                        if audio.file_size_bytes > int(settings.size_threshold_mb * 1024 * 1024)
+                        else "چنل اصلی"
+                    )
+                    with self._lock:
+                        self._current_step = f"در حال ارسال به {target_name} ({size_mb:.1f} MB)"
+
+                    res = self._sender_fn(
+                        bot_token=settings.telegram_bot_token,
+                        main_channel_id=settings.main_channel_id,
+                        large_channel_id=settings.large_channel_id,
+                        size_threshold_mb=settings.size_threshold_mb,
+                        item=item,
+                        audio=audio,
+                        stop_event=self._stop_event,
+                    )
+
+                    self.db.mark_sent(
+                        item,
+                        target_channel=res.target_channel,
+                        file_size_bytes=res.file_size_bytes,
+                    )
+                    with self._lock:
+                        self._processed_count += 1
+                        if res.target_channel == "large":
+                            self._sent_large_count += 1
+                        else:
+                            self._sent_main_count += 1
+
+                    self._log(
+                        "SUCCESS",
+                        f"ارسال شد ({res.target_channel}, {size_mb:.1f} MB): {label}",
+                    )
+                except TelegramConfigError as exc:
+                    msg = str(exc)
+                    with self._lock:
+                        self._last_error = msg
+                    self._log("ERROR", f"خطای تنظیمات تلگرام — توقف خودکار: {msg}")
+                    self._stop_event.set()
+                    break
+                except (DownloadError, TelegramSendError, Exception) as exc:
+                    if self._stop_event.is_set():
+                        break
+                    err_msg = str(exc) or exc.__class__.__name__
+                    self.db.mark_failed(item, error_message=err_msg)
+                    with self._lock:
+                        self._processed_count += 1
+                        self._failed_count += 1
+                        self._last_error = f"{label}: {err_msg}"
+                    self._log("ERROR", f"ناموفق {label} -> {err_msg}")
+                finally:
+                    if audio is not None:
+                        audio.cleanup()
+
+                # Delay between tracks to avoid Telegram FloodWait
+                if idx < len(tracks) and not self._stop_event.is_set():
+                    with self._lock:
+                        self._current_step = f"انتظار {settings.delay_seconds:.1f} ثانیه (محدودیت نرخ تلگرام)..."
+                    if not _sleep_interruptible(settings.delay_seconds, self._stop_event):
+                        break
+
+            if self._stop_event.is_set():
+                self._log("WARNING", "پردازش متوقف شد.")
+            else:
+                self._log(
+                    "SUCCESS",
+                    f"پایان صف ارسال! موفق (اصلی: {self._sent_main_count} | >۲۰MB: {self._sent_large_count}) | ناموفق: {self._failed_count}",
+                )
+        finally:
+            with self._lock:
+                self._state = "idle"
+                self._pause_event.clear()
+                self._stop_event.clear()
+                self._current_track = ""
+                self._current_step = "آماده"
+                self._pause_started_at = None
+
+    def get_status(self) -> dict:
+        with self._lock:
+            total = self._total_selected
+            processed = self._processed_count
+            percent = round((processed / total) * 100, 1) if total > 0 else 0.0
+
+            elapsed = 0.0
+            eta = None
+            if self._started_at is not None and self._state != "idle":
+                paused_extra = (
+                    (time.monotonic() - self._pause_started_at)
+                    if self._pause_started_at is not None
+                    else 0.0
+                )
+                elapsed = max(0.0, time.monotonic() - self._started_at - self._paused_seconds - paused_extra)
+                if processed > 0 and total > processed:
+                    avg_per_item = elapsed / processed
+                    eta = round(avg_per_item * (total - processed))
+
+            return {
+                "state": self._state,
+                "mode": self._mode,
+                "total_selected": total,
+                "matched_count": self._matched_count,
+                "skipped_count": self._skipped_count,
+                "processed_count": processed,
+                "sent_main_count": self._sent_main_count,
+                "sent_large_count": self._sent_large_count,
+                "failed_count": self._failed_count,
+                "percent": percent,
+                "elapsed_seconds": round(elapsed),
+                "eta_seconds": eta,
+                "current_track": self._current_track,
+                "current_step": self._current_step,
+                "last_error": self._last_error,
+            }

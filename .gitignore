@@ -1,0 +1,11 @@
+.venv/
+__pycache__/
+*.py[cod]
+data/
+.env
+*.db
+*.db-wal
+*.db-shm
+*.mp3
+cookies.txt
+.pytest_cache/

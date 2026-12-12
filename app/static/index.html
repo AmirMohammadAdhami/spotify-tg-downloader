@@ -1,0 +1,938 @@
+<!DOCTYPE html>
+<html lang="fa" dir="rtl">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Spotify → Telegram Downloader</title>
+  <style>
+    :root {
+      --bg: #0b0f14;
+      --surface: #121821;
+      --surface-2: #18212d;
+      --border: #263242;
+      --text: #e8eef5;
+      --muted: #93a4b8;
+      --accent: #1db954;
+      --accent-hover: #1ed760;
+      --info: #38bdf8;
+      --warn: #f59e0b;
+      --danger: #ef4444;
+      --radius: 12px;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: system-ui, -apple-system, "Segoe UI", Tahoma, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      line-height: 1.55;
+      font-size: 14px;
+    }
+    .ltr { direction: ltr; text-align: left; }
+    .mono { font-family: ui-monospace, SFMono-Regular, Consolas, monospace; }
+    .hidden { display: none !important; }
+    .container { max-width: 1220px; margin: 0 auto; padding: 20px 16px 48px; }
+
+    /* Login */
+    .login-wrap {
+      min-height: 100vh;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 16px;
+    }
+    .login-card {
+      width: 100%;
+      max-width: 400px;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 28px;
+      box-shadow: 0 20px 45px rgba(0, 0, 0, 0.45);
+    }
+
+    /* Header */
+    .topbar {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      margin-bottom: 18px;
+      padding-bottom: 14px;
+      border-bottom: 1px solid var(--border);
+    }
+    .brand { display: flex; align-items: center; gap: 10px; }
+    .brand-dot {
+      width: 12px; height: 12px; border-radius: 50%;
+      background: var(--accent);
+      box-shadow: 0 0 12px var(--accent);
+    }
+    h1 { margin: 0; font-size: 19px; font-weight: 700; }
+    h2 { margin: 0 0 12px; font-size: 15px; font-weight: 700; color: #f3f7fc; }
+
+    .badge {
+      display: inline-flex; align-items: center; gap: 6px;
+      padding: 4px 10px; border-radius: 999px; font-size: 12px; font-weight: 600;
+      background: var(--surface-2); border: 1px solid var(--border); color: var(--muted);
+    }
+    .badge.running { border-color: rgba(29, 185, 84, 0.5); color: var(--accent); background: rgba(29, 185, 84, 0.12); }
+    .badge.paused { border-color: rgba(245, 158, 11, 0.5); color: var(--warn); background: rgba(245, 158, 11, 0.12); }
+    .badge.stopping { border-color: rgba(239, 68, 68, 0.5); color: var(--danger); background: rgba(239, 68, 68, 0.12); }
+
+    .alert {
+      padding: 10px 14px;
+      border-radius: 10px;
+      margin-bottom: 14px;
+      font-size: 13px;
+      border: 1px solid;
+    }
+    .alert-warn { background: rgba(245, 158, 11, 0.1); border-color: rgba(245, 158, 11, 0.35); color: #fcd34d; }
+    .alert-err { background: rgba(239, 68, 68, 0.12); border-color: rgba(239, 68, 68, 0.4); color: #fca5a5; }
+    .alert-ok { background: rgba(29, 185, 84, 0.12); border-color: rgba(29, 185, 84, 0.4); color: #86efac; }
+
+    .grid-2 {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 16px;
+      margin-bottom: 16px;
+    }
+    @media (max-width: 900px) {
+      .grid-2 { grid-template-columns: 1fr; }
+    }
+
+    .card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 18px;
+      margin-bottom: 16px;
+    }
+    .grid-2 .card { margin-bottom: 0; }
+
+    /* Progress & Stats */
+    .progress-bar-bg {
+      width: 100%; height: 14px; background: var(--surface-2);
+      border-radius: 999px; overflow: hidden; border: 1px solid var(--border);
+      margin: 10px 0;
+    }
+    .progress-bar-fill {
+      height: 100%; width: 0%;
+      background: linear-gradient(90deg, #169c46, #1db954, #22c55e);
+      transition: width 0.35s ease;
+    }
+    .stats-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(135px, 1fr));
+      gap: 10px;
+      margin-top: 12px;
+    }
+    .stat-box {
+      background: var(--surface-2);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 10px 12px;
+    }
+    .stat-label { font-size: 11px; color: var(--muted); }
+    .stat-val { font-size: 19px; font-weight: 700; margin-top: 2px; }
+    .stat-val.green { color: var(--accent); }
+    .stat-val.blue { color: var(--info); }
+    .stat-val.red { color: var(--danger); }
+    .stat-val.warn { color: var(--warn); }
+
+    /* Forms & Inputs */
+    .form-row { margin-bottom: 12px; }
+    .form-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(170px, 1fr));
+      gap: 12px;
+    }
+    label { display: block; font-size: 12px; color: var(--muted); margin-bottom: 5px; }
+    input[type="text"], input[type="password"], input[type="number"], select {
+      width: 100%;
+      padding: 9px 11px;
+      border-radius: 8px;
+      border: 1px solid var(--border);
+      background: var(--bg);
+      color: var(--text);
+      font-size: 13px;
+      outline: none;
+    }
+    input:focus, select:focus { border-color: var(--accent); }
+    .check-row {
+      display: flex; align-items: center; gap: 8px; cursor: pointer;
+      font-size: 13px; color: var(--text); user-select: none;
+    }
+    .check-row input { width: 16px; height: 16px; accent-color: var(--accent); }
+
+    /* Buttons */
+    .btn-row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+    button {
+      border: 1px solid var(--border);
+      background: var(--surface-2);
+      color: var(--text);
+      padding: 8px 14px;
+      border-radius: 8px;
+      font-size: 13px;
+      font-weight: 600;
+      cursor: pointer;
+      transition: background 0.15s, border-color 0.15s, opacity 0.15s;
+    }
+    button:hover:not(:disabled) { border-color: #3d4f66; background: #1e2937; }
+    button:disabled { opacity: 0.45; cursor: not-allowed; }
+    .btn-primary { background: var(--accent); border-color: var(--accent); color: #06210f; }
+    .btn-primary:hover:not(:disabled) { background: var(--accent-hover); border-color: var(--accent-hover); }
+    .btn-warn { background: rgba(245, 158, 11, 0.16); border-color: rgba(245, 158, 11, 0.45); color: #fcd34d; }
+    .btn-danger { background: rgba(239, 68, 68, 0.15); border-color: rgba(239, 68, 68, 0.45); color: #fca5a5; }
+    .btn-info { background: rgba(56, 189, 248, 0.15); border-color: rgba(56, 189, 248, 0.4); color: #7dd3fc; }
+    .btn-sm { padding: 5px 10px; font-size: 12px; }
+
+    /* Dropzone */
+    .file-box {
+      border: 1px dashed #334254;
+      background: var(--bg);
+      border-radius: 10px;
+      padding: 12px;
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      margin-bottom: 10px;
+    }
+    .muted { color: var(--muted); font-size: 12px; }
+
+    /* Logs */
+    .log-box {
+      background: #070a0e;
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 10px 12px;
+      height: 260px;
+      overflow-y: auto;
+      font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+      font-size: 12px;
+      direction: ltr;
+      text-align: left;
+    }
+    .log-line { padding: 2px 0; border-bottom: 1px solid rgba(255,255,255,0.03); word-break: break-word; }
+    .lvl-INFO { color: #93c5fd; }
+    .lvl-SUCCESS { color: #4ade80; }
+    .lvl-WARNING { color: #fbbf24; }
+    .lvl-ERROR { color: #f87171; }
+
+    /* Table */
+    .table-wrap { overflow-x: auto; max-height: 320px; overflow-y: auto; border: 1px solid var(--border); border-radius: 10px; }
+    table { width: 100%; border-collapse: collapse; font-size: 12.5px; }
+    th, td { padding: 8px 10px; text-align: right; border-bottom: 1px solid var(--border); }
+    th { background: var(--surface-2); color: var(--muted); position: sticky; top: 0; font-weight: 600; }
+    tr:hover td { background: rgba(255, 255, 255, 0.02); }
+  </style>
+</head>
+<body>
+
+  <!-- Login View -->
+  <div id="loginView" class="login-wrap hidden">
+    <div class="login-card">
+      <div class="brand" style="margin-bottom: 16px;">
+        <span class="brand-dot"></span>
+        <h1>Spotify → Telegram</h1>
+      </div>
+      <p class="muted" style="margin-top: 0;">برای ورود به پنل مدیریت دانلود و ارسال، رمز عبور سرور را وارد کنید.</p>
+      <div id="loginError" class="alert alert-err hidden"></div>
+      <form id="loginForm">
+        <div class="form-row">
+          <label for="loginPassword">رمز عبور (ADMIN_PASSWORD)</label>
+          <input id="loginPassword" type="password" class="ltr" placeholder="••••••••" required />
+        </div>
+        <button type="submit" class="btn-primary" style="width: 100%;">ورود به پنل</button>
+      </form>
+    </div>
+  </div>
+
+  <!-- Dashboard View -->
+  <div id="appView" class="container hidden">
+    <div class="topbar">
+      <div class="brand">
+        <span class="brand-dot"></span>
+        <h1>Spotify → Telegram Downloader</h1>
+        <span id="jobStateBadge" class="badge">آماده</span>
+      </div>
+      <div class="btn-row">
+        <span id="defaultPwWarn" class="badge hidden" style="color: #fcd34d; border-color: rgba(245,158,11,0.4);">
+          رمز پیش‌فرض فعال است (در .env تغییر دهید)
+        </span>
+        <button id="logoutBtn" class="btn-sm">خروج</button>
+      </div>
+    </div>
+
+    <div id="toastArea" class="alert hidden"></div>
+
+    <!-- Progress Card -->
+    <div class="card">
+      <div style="display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 8px;">
+        <div>
+          <strong id="progressPercent" class="mono" style="font-size: 20px; color: var(--accent);">0%</strong>
+          <span id="currentStepText" class="muted" style="margin-right: 10px;">آماده شروع</span>
+        </div>
+        <div class="muted mono ltr" id="timingText">Elapsed: 00:00 | ETA: --:--</div>
+      </div>
+      <div class="progress-bar-bg">
+        <div id="progressFill" class="progress-bar-fill"></div>
+      </div>
+      <div id="currentTrackText" class="mono ltr muted" style="min-height: 18px;"></div>
+
+      <div class="stats-grid">
+        <div class="stat-box">
+          <div class="stat-label">صف فعلی (پردازش / کل)</div>
+          <div class="stat-val mono" id="statQueue">0 / 0</div>
+        </div>
+        <div class="stat-box">
+          <div class="stat-label">ارسال چنل اصلی (صف / کل)</div>
+          <div class="stat-val green mono" id="statMain">0 / 0</div>
+        </div>
+        <div class="stat-box">
+          <div class="stat-label">چنل &gt;20MB (صف / کل)</div>
+          <div class="stat-val blue mono" id="statLarge">0 / 0</div>
+        </div>
+        <div class="stat-box">
+          <div class="stat-label">ناموفق (صف / کل دیتابیس)</div>
+          <div class="stat-val red mono" id="statFailed">0 / 0</div>
+        </div>
+        <div class="stat-box">
+          <div class="stat-label">ردشده (ارسال قبلی)</div>
+          <div class="stat-val warn mono" id="statSkipped">0</div>
+        </div>
+      </div>
+    </div>
+
+    <!-- Files & Settings -->
+    <div class="grid-2">
+      <!-- Upload Card -->
+      <div class="card">
+        <h2>۱. فایل‌های ورودی (CSV و کوکی یوتیوب)</h2>
+
+        <div class="file-box">
+          <div>
+            <div><strong>فایل لیست آهنگ‌ها (CSV)</strong></div>
+            <div id="csvInfo" class="muted">هنوز فایلی آپلود نشده است.</div>
+          </div>
+          <div class="btn-row">
+            <input type="file" id="csvFileInput" accept=".csv" class="hidden" />
+            <button id="uploadCsvBtn" class="btn-primary btn-sm">آپلود فایل CSV</button>
+            <button id="useSeedCsvBtn" class="btn-info btn-sm hidden">استفاده از Liked_Songs.csv سرور</button>
+          </div>
+        </div>
+
+        <div class="file-box">
+          <div>
+            <div><strong>فایل کوکی یوتیوب (cookies.txt)</strong></div>
+            <div id="cookiesInfo" class="muted">آپلود نشده (برای جلوگیری از بلاک یوتیوب روی سرور توصیه می‌شود)</div>
+          </div>
+          <div class="btn-row">
+            <input type="file" id="cookiesFileInput" accept=".txt" class="hidden" />
+            <button id="uploadCookiesBtn" class="btn-sm">آپلود cookies.txt</button>
+            <button id="deleteCookiesBtn" class="btn-danger btn-sm hidden">حذف</button>
+          </div>
+        </div>
+
+        <label class="check-row" style="margin-top: 8px;">
+          <input type="checkbox" id="cookiesEnabledChk" checked />
+          <span>استفاده از cookies.txt هنگام دانلود از یوتیوب</span>
+        </label>
+      </div>
+
+      <!-- Telegram & Audio Settings -->
+      <div class="card">
+        <h2>۲. تنظیمات ربات تلگرام و کیفیت</h2>
+        <div class="form-row">
+          <label for="botTokenInput">Telegram Bot Token <span id="tokenStatus" class="mono muted"></span></label>
+          <input id="botTokenInput" type="password" class="ltr" placeholder="برای تغییر توکن جدید را وارد کنید (در غیر این صورت خالی بگذارید)" />
+        </div>
+        <div class="form-grid">
+          <div class="form-row">
+            <label for="mainChannelInput">آیدی چنل اصلی (&lt;= 20MB)</label>
+            <input id="mainChannelInput" type="text" class="ltr" placeholder="@my_music یا -1001234567890" />
+          </div>
+          <div class="form-row">
+            <label for="largeChannelInput">آیدی چنل فایل‌های &gt; 20MB</label>
+            <input id="largeChannelInput" type="text" class="ltr" placeholder="@my_large_music یا -1009876543210" />
+          </div>
+        </div>
+        <div class="form-grid">
+          <div class="form-row">
+            <label for="bitrateSelect">کیفیت MP3</label>
+            <select id="bitrateSelect" class="ltr">
+              <option value="320">320 kbps (پیش‌فرض)</option>
+              <option value="192">192 kbps (متعادل)</option>
+              <option value="128">128 kbps (کم‌حجم)</option>
+            </select>
+          </div>
+          <div class="form-row">
+            <label for="delayInput">مکث بین هر ارسال (ثانیه)</label>
+            <input id="delayInput" type="number" class="ltr" min="0.5" max="60" step="0.5" value="3.5" />
+          </div>
+          <div class="form-row">
+            <label for="thresholdInput">سقف حجم چنل اصلی (MB)</label>
+            <input id="thresholdInput" type="number" class="ltr" min="1" max="48" step="1" value="20" />
+          </div>
+        </div>
+        <div class="btn-row">
+          <button id="saveConfigBtn" class="btn-primary">ذخیره تنظیمات</button>
+          <button id="testTelegramBtn" class="btn-info">تست اتصال ربات و چنل‌ها</button>
+        </div>
+        <div id="telegramTestResult" class="muted" style="margin-top: 8px;"></div>
+      </div>
+    </div>
+
+    <!-- Filter & Job Controls -->
+    <div class="card">
+      <div style="display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 10px; margin-bottom: 12px;">
+        <h2 style="margin: 0;">۳. فیلتر انتخاب آهنگ‌ها و کنترل اجرا</h2>
+        <div class="btn-row">
+          <button type="button" class="btn-sm" id="presetAllBtn">همه آهنگ‌ها</button>
+          <button type="button" class="btn-sm" id="presetFirstHalfBtn">۱۰۰۰ تای اول (۱ تا ۱۰۰۰)</button>
+          <button type="button" class="btn-sm" id="presetSecondHalfBtn">ادامه (۱۰۰۱ تا آخر)</button>
+        </div>
+      </div>
+
+      <div class="form-grid">
+        <div class="form-row">
+          <label for="startRowInput">از ردیف (Start Row)</label>
+          <input id="startRowInput" type="number" class="ltr" min="1" placeholder="مثلاً 1" />
+        </div>
+        <div class="form-row">
+          <label for="endRowInput">تا ردیف (End Row)</label>
+          <input id="endRowInput" type="number" class="ltr" min="1" placeholder="مثلاً 1000" />
+        </div>
+        <div class="form-row">
+          <label for="limitInput">حداکثر تعداد در این اجرا (Limit)</label>
+          <input id="limitInput" type="number" class="ltr" min="1" placeholder="بدون محدودیت" />
+        </div>
+        <div class="form-row">
+          <label for="searchInput">فیلتر متن (آهنگ / آرتیست / آلبوم)</label>
+          <input id="searchInput" type="text" placeholder="اختیاری..." />
+        </div>
+      </div>
+
+      <div style="display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 10px; margin: 6px 0 14px;">
+        <label class="check-row">
+          <input type="checkbox" id="skipSentChk" checked />
+          <span>رد کردن خودکار آهنگ‌هایی که قبلاً با موفقیت ارسال شده‌اند</span>
+        </label>
+        <div id="previewBox" class="badge">در حال بررسی...</div>
+      </div>
+
+      <div class="btn-row">
+        <button id="startBtn" class="btn-primary">شروع دانلود و ارسال</button>
+        <button id="pauseBtn" class="btn-warn" disabled>توقف موقت (Pause)</button>
+        <button id="resumeBtn" class="btn-primary" disabled>ادامه (Resume)</button>
+        <button id="stopBtn" class="btn-danger" disabled>توقف کامل (Stop)</button>
+        <button id="retryFailedBtn" class="btn-info">تلاش مجدد برای ناموفق‌ها</button>
+      </div>
+    </div>
+
+    <!-- Live Logs -->
+    <div class="card">
+      <div style="display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 10px; margin-bottom: 10px;">
+        <h2 style="margin: 0;">۴. لاگ زنده (Live Logs)</h2>
+        <div class="btn-row">
+          <label class="check-row" style="font-size: 12px;">
+            <input type="checkbox" id="autoScrollChk" checked />
+            <span>اسکرول خودکار</span>
+          </label>
+          <button id="clearLogsBtn" class="btn-sm">پاک کردن لاگ</button>
+        </div>
+      </div>
+      <div id="logBox" class="log-box"></div>
+    </div>
+
+    <!-- Failed Tracks Table -->
+    <div class="card">
+      <div style="display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 10px; margin-bottom: 10px;">
+        <h2 style="margin: 0;">۵. آهنگ‌های پیدا نشده / ناموفق (<span id="failedCountHeader">0</span>)</h2>
+        <div class="btn-row">
+          <button id="downloadFailedBtn" class="btn-info btn-sm">دانلود failed_songs.csv</button>
+          <button id="clearFailedBtn" class="btn-sm">پاک کردن لیست خطاها</button>
+          <button id="resetAllBtn" class="btn-danger btn-sm">ریست کل تاریخچه</button>
+        </div>
+      </div>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>ردیف</th>
+              <th>نام آهنگ</th>
+              <th>آرتیست</th>
+              <th>علت خطا</th>
+              <th>تلاش</th>
+              <th>زمان</th>
+            </tr>
+          </thead>
+          <tbody id="failedTableBody">
+            <tr><td colspan="6" class="muted" style="text-align: center;">موردی ثبت نشده است.</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    const $ = (id) => document.getElementById(id);
+
+    let totalCsvTracks = 0;
+    let previewTimer = null;
+    let pollTimer = null;
+
+    function escapeHtml(str) {
+      return String(str ?? "")
+        .replace(/&/g, "&amp;")
+        .replace(/</g, "&lt;")
+        .replace(/>/g, "&gt;")
+        .replace(/"/g, "&quot;");
+    }
+
+    function fmtDuration(sec) {
+      if (sec == null || isNaN(sec)) return "--:--";
+      sec = Math.max(0, Math.floor(sec));
+      const h = Math.floor(sec / 3600);
+      const m = Math.floor((sec % 3600) / 60);
+      const s = sec % 60;
+      const pad = (n) => String(n).padStart(2, "0");
+      return h > 0 ? `${h}:${pad(m)}:${pad(s)}` : `${pad(m)}:${pad(s)}`;
+    }
+
+    function showToast(msg, kind = "ok") {
+      const box = $("toastArea");
+      box.textContent = msg;
+      box.className = `alert ${kind === "err" ? "alert-err" : kind === "warn" ? "alert-warn" : "alert-ok"}`;
+      box.classList.remove("hidden");
+      setTimeout(() => box.classList.add("hidden"), 6000);
+    }
+
+    async function api(url, opts = {}) {
+      const resp = await fetch(url, {
+        credentials: "same-origin",
+        ...opts,
+      });
+      if (resp.status === 401 && url !== "/api/login") {
+        showLogin();
+        throw new Error("نیاز به ورود مجدد");
+      }
+      const isJson = (resp.headers.get("content-type") || "").includes("application/json");
+      const data = isJson ? await resp.json() : null;
+      if (!resp.ok) {
+        throw new Error((data && data.detail) || `HTTP ${resp.status}`);
+      }
+      return data;
+    }
+
+    function showLogin() {
+      if (pollTimer) { clearInterval(pollTimer); pollTimer = null; }
+      $("appView").classList.add("hidden");
+      $("loginView").classList.remove("hidden");
+      $("loginPassword").focus();
+    }
+
+    async function showDashboard() {
+      $("loginView").classList.add("hidden");
+      $("appView").classList.remove("hidden");
+      await loadConfig();
+      await refreshStatus();
+      await refreshPreview();
+      if (!pollTimer) {
+        pollTimer = setInterval(refreshStatus, 1800);
+      }
+    }
+
+    async function loadConfig() {
+      const cfg = await api("/api/config");
+      totalCsvTracks = cfg.csv_total_tracks || 0;
+
+      if (cfg.is_default_password) $("defaultPwWarn").classList.remove("hidden");
+      else $("defaultPwWarn").classList.add("hidden");
+
+      $("tokenStatus").textContent = cfg.has_bot_token ? `(ذخیره شده: ${cfg.bot_token_masked})` : "(تنظیم نشده)";
+      $("mainChannelInput").value = cfg.main_channel_id || "";
+      $("largeChannelInput").value = cfg.large_channel_id || "";
+      $("bitrateSelect").value = cfg.audio_bitrate || "320";
+      $("delayInput").value = cfg.delay_seconds ?? 3.5;
+      $("thresholdInput").value = cfg.size_threshold_mb ?? 20;
+      $("cookiesEnabledChk").checked = !!cfg.cookies_enabled;
+
+      if (cfg.csv_exists) {
+        $("csvInfo").textContent = `${cfg.csv_filename || "current.csv"} — ${totalCsvTracks} آهنگ`;
+      } else {
+        $("csvInfo").textContent = "هنوز فایلی آپلود نشده است.";
+      }
+
+      if (cfg.seed_csv_available) $("useSeedCsvBtn").classList.remove("hidden");
+      else $("useSeedCsvBtn").classList.add("hidden");
+
+      if (cfg.cookies_exists) {
+        $("cookiesInfo").textContent = "فایل cookies.txt روی سرور موجود است.";
+        $("deleteCookiesBtn").classList.remove("hidden");
+      } else {
+        $("cookiesInfo").textContent = "آپلود نشده (برای جلوگیری از محدودیت یوتیوب روی سرور توصیه می‌شود)";
+        $("deleteCookiesBtn").classList.add("hidden");
+      }
+    }
+
+    function getFilterPayload() {
+      const sr = $("startRowInput").value ? parseInt($("startRowInput").value, 10) : null;
+      const er = $("endRowInput").value ? parseInt($("endRowInput").value, 10) : null;
+      const lim = $("limitInput").value ? parseInt($("limitInput").value, 10) : null;
+      const search = $("searchInput").value.trim();
+      const skip_sent = $("skipSentChk").checked;
+      return { start_row: sr, end_row: er, limit: lim, search, skip_sent };
+    }
+
+    async function refreshPreview() {
+      try {
+        const f = getFilterPayload();
+        const params = new URLSearchParams();
+        if (f.start_row) params.set("start_row", f.start_row);
+        if (f.end_row) params.set("end_row", f.end_row);
+        if (f.limit) params.set("limit", f.limit);
+        if (f.search) params.set("search", f.search);
+        params.set("skip_sent", String(f.skip_sent));
+
+        const p = await api(`/api/csv/preview?${params.toString()}`);
+        if (!p.csv_exists) {
+          $("previewBox").textContent = "ابتدا فایل CSV را آپلود کنید";
+          return;
+        }
+        $("previewBox").textContent =
+          `در بازه: ${p.matched_range_search} | ردشده قبلی: ${p.skipped_already_sent} | آماده ارسال: ${p.ready_to_send}`;
+      } catch (e) {
+        $("previewBox").textContent = e.message;
+      }
+    }
+
+    function schedulePreview() {
+      clearTimeout(previewTimer);
+      previewTimer = setTimeout(refreshPreview, 250);
+    }
+
+    async function refreshStatus() {
+      try {
+        const data = await api("/api/status");
+        const j = data.job;
+        const db = data.db_summary;
+
+        // State badge & controls
+        const badge = $("jobStateBadge");
+        const stateLabels = {
+          idle: "آماده",
+          running: "در حال اجرا",
+          paused: "متوقف موقت (Paused)",
+          stopping: "در حال توقف...",
+        };
+        badge.textContent = stateLabels[j.state] || j.state;
+        badge.className = `badge ${j.state !== "idle" ? j.state : ""}`;
+
+        $("startBtn").disabled = j.state !== "idle";
+        $("retryFailedBtn").disabled = j.state !== "idle";
+        $("pauseBtn").disabled = j.state !== "running";
+        $("resumeBtn").disabled = j.state !== "paused";
+        $("stopBtn").disabled = j.state === "idle" || j.state === "stopping";
+
+        // Progress bar
+        $("progressPercent").textContent = `${j.percent}%`;
+        $("progressFill").style.width = `${j.percent}%`;
+        $("currentStepText").textContent = j.current_step || "آماده";
+        $("currentTrackText").textContent = j.current_track || "";
+        $("timingText").textContent = `Elapsed: ${fmtDuration(j.elapsed_seconds)} | ETA: ${fmtDuration(j.eta_seconds)}`;
+
+        $("statQueue").textContent = `${j.processed_count} / ${j.total_selected}`;
+        $("statMain").textContent = `${j.sent_main_count} / ${db.sent_main}`;
+        $("statLarge").textContent = `${j.sent_large_count} / ${db.sent_large}`;
+        $("statFailed").textContent = `${j.failed_count} / ${db.failed_total}`;
+        $("statSkipped").textContent = String(j.skipped_count);
+
+        // Logs
+        const logBox = $("logBox");
+        const shouldScroll = $("autoScrollChk").checked;
+        logBox.innerHTML = (data.logs || [])
+          .map(
+            (l) =>
+              `<div class="log-line"><span class="muted">[${escapeHtml(l.timestamp)}]</span> ` +
+              `<span class="lvl-${escapeHtml(l.level)}">[${escapeHtml(l.level)}]</span> ` +
+              `${escapeHtml(l.message)}</div>`
+          )
+          .join("");
+        if (shouldScroll) {
+          logBox.scrollTop = logBox.scrollHeight;
+        }
+
+        // Failed table
+        const failed = data.failed_tracks || [];
+        $("failedCountHeader").textContent = String(db.failed_total);
+        const tbody = $("failedTableBody");
+        if (failed.length === 0) {
+          tbody.innerHTML = '<tr><td colspan="6" class="muted" style="text-align: center;">موردی ثبت نشده است.</td></tr>';
+        } else {
+          tbody.innerHTML = failed
+            .map(
+              (f) => `<tr>
+                <td class="mono">${escapeHtml(f.row_number)}</td>
+                <td>${escapeHtml(f.track_name)}</td>
+                <td>${escapeHtml(f.artist_names)}</td>
+                <td class="ltr" style="color: #fca5a5;">${escapeHtml(f.error_message)}</td>
+                <td class="mono">${escapeHtml(f.attempts)}</td>
+                <td class="mono ltr muted">${escapeHtml(f.updated_at)}</td>
+              </tr>`
+            )
+            .join("");
+        }
+      } catch (e) {
+        // Ignore transient poll errors if logged out
+      }
+    }
+
+    // Event bindings
+    $("loginForm").addEventListener("submit", async (e) => {
+      e.preventDefault();
+      $("loginError").classList.add("hidden");
+      try {
+        await api("/api/login", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ password: $("loginPassword").value }),
+        });
+        $("loginPassword").value = "";
+        await showDashboard();
+      } catch (err) {
+        $("loginError").textContent = err.message;
+        $("loginError").classList.remove("hidden");
+      }
+    });
+
+    $("logoutBtn").addEventListener("click", async () => {
+      await api("/api/logout", { method: "POST" });
+      showLogin();
+    });
+
+    $("uploadCsvBtn").addEventListener("click", () => $("csvFileInput").click());
+    $("csvFileInput").addEventListener("change", async (e) => {
+      const file = e.target.files[0];
+      if (!file) return;
+      const fd = new FormData();
+      fd.append("file", file);
+      try {
+        const res = await api("/api/upload-csv", { method: "POST", body: fd });
+        showToast(`فایل ${res.csv_filename} با ${res.total_tracks} آهنگ آپلود شد.`);
+        await loadConfig();
+        await refreshPreview();
+      } catch (err) {
+        showToast(err.message, "err");
+      } finally {
+        e.target.value = "";
+      }
+    });
+
+    $("useSeedCsvBtn").addEventListener("click", async () => {
+      try {
+        const res = await api("/api/use-seed-csv", { method: "POST" });
+        showToast(`فایل ${res.csv_filename} (${res.total_tracks} آهنگ) بارگذاری شد.`);
+        await loadConfig();
+        await refreshPreview();
+      } catch (err) {
+        showToast(err.message, "err");
+      }
+    });
+
+    $("uploadCookiesBtn").addEventListener("click", () => $("cookiesFileInput").click());
+    $("cookiesFileInput").addEventListener("change", async (e) => {
+      const file = e.target.files[0];
+      if (!file) return;
+      const fd = new FormData();
+      fd.append("file", file);
+      try {
+        const res = await api("/api/upload-cookies", { method: "POST", body: fd });
+        showToast(`کوکی یوتیوب آپلود شد (${res.cookie_lines} ردیف).`);
+        await loadConfig();
+      } catch (err) {
+        showToast(err.message, "err");
+      } finally {
+        e.target.value = "";
+      }
+    });
+
+    $("deleteCookiesBtn").addEventListener("click", async () => {
+      try {
+        await api("/api/cookies", { method: "DELETE" });
+        showToast("فایل کوکی حذف شد.", "warn");
+        await loadConfig();
+      } catch (err) {
+        showToast(err.message, "err");
+      }
+    });
+
+    $("saveConfigBtn").addEventListener("click", async () => {
+      try {
+        const payload = {
+          main_channel_id: $("mainChannelInput").value.trim(),
+          large_channel_id: $("largeChannelInput").value.trim(),
+          audio_bitrate: $("bitrateSelect").value,
+          delay_seconds: parseFloat($("delayInput").value || "3.5"),
+          size_threshold_mb: parseFloat($("thresholdInput").value || "20"),
+          cookies_enabled: $("cookiesEnabledChk").checked,
+        };
+        const tok = $("botTokenInput").value.trim();
+        if (tok) payload.telegram_bot_token = tok;
+
+        await api("/api/config", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(payload),
+        });
+        $("botTokenInput").value = "";
+        showToast("تنظیمات با موفقیت ذخیره شد.");
+        await loadConfig();
+      } catch (err) {
+        showToast(err.message, "err");
+      }
+    });
+
+    $("testTelegramBtn").addEventListener("click", async () => {
+      const resBox = $("telegramTestResult");
+      resBox.textContent = "در حال تست اتصال به تلگرام...";
+      try {
+        const payload = {
+          telegram_bot_token: $("botTokenInput").value.trim() || null,
+          main_channel_id: $("mainChannelInput").value.trim(),
+          large_channel_id: $("largeChannelInput").value.trim(),
+        };
+        const r = await api("/api/test-telegram", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(payload),
+        });
+        const mStatus = r.main_channel.ok ? "✅" : "❌";
+        const lStatus = !r.large_channel.configured ? "⚪" : r.large_channel.ok ? "✅" : "❌";
+        resBox.innerHTML =
+          `ربات: <span class="mono ltr">${escapeHtml(r.bot_username)}</span> | ` +
+          `چنل اصلی: ${mStatus} ${escapeHtml(r.main_channel.message)} | ` +
+          `چنل &gt;20MB: ${lStatus} ${escapeHtml(r.large_channel.message)}`;
+      } catch (err) {
+        resBox.innerHTML = `<span style="color: #fca5a5;">❌ ${escapeHtml(err.message)}</span>`;
+      }
+    });
+
+    // Filter presets & live preview
+    $("presetAllBtn").addEventListener("click", () => {
+      $("startRowInput").value = "";
+      $("endRowInput").value = "";
+      $("limitInput").value = "";
+      schedulePreview();
+    });
+    $("presetFirstHalfBtn").addEventListener("click", () => {
+      $("startRowInput").value = "1";
+      $("endRowInput").value = "1000";
+      $("limitInput").value = "";
+      schedulePreview();
+    });
+    $("presetSecondHalfBtn").addEventListener("click", () => {
+      $("startRowInput").value = "1001";
+      $("endRowInput").value = totalCsvTracks > 1000 ? String(totalCsvTracks) : "";
+      $("limitInput").value = "";
+      schedulePreview();
+    });
+
+    ["startRowInput", "endRowInput", "limitInput", "searchInput", "skipSentChk"].forEach((id) => {
+      $(id).addEventListener("input", schedulePreview);
+      $(id).addEventListener("change", schedulePreview);
+    });
+
+    $("startBtn").addEventListener("click", async () => {
+      try {
+        await api("/api/job/start", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(getFilterPayload()),
+        });
+        showToast("پردازش شروع شد.");
+        await refreshStatus();
+      } catch (err) {
+        showToast(err.message, "err");
+      }
+    });
+
+    $("pauseBtn").addEventListener("click", async () => {
+      await api("/api/job/pause", { method: "POST" });
+      await refreshStatus();
+    });
+
+    $("resumeBtn").addEventListener("click", async () => {
+      await api("/api/job/resume", { method: "POST" });
+      await refreshStatus();
+    });
+
+    $("stopBtn").addEventListener("click", async () => {
+      await api("/api/job/stop", { method: "POST" });
+      await refreshStatus();
+    });
+
+    $("retryFailedBtn").addEventListener("click", async () => {
+      try {
+        await api("/api/job/retry-failed", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ limit: $("limitInput").value ? parseInt($("limitInput").value, 10) : null }),
+        });
+        showToast("تلاش مجدد برای آهنگ‌های ناموفق شروع شد.");
+        await refreshStatus();
+      } catch (err) {
+        showToast(err.message, "err");
+      }
+    });
+
+    $("clearLogsBtn").addEventListener("click", async () => {
+      await api("/api/logs/clear", { method: "POST" });
+      await refreshStatus();
+    });
+
+    $("downloadFailedBtn").addEventListener("click", () => {
+      window.location.href = "/api/failed/download";
+    });
+
+    $("clearFailedBtn").addEventListener("click", async () => {
+      if (!confirm("لیست آهنگ‌های ناموفق پاک شود؟")) return;
+      try {
+        await api("/api/state/reset-failed", { method: "POST" });
+        await refreshStatus();
+        await refreshPreview();
+      } catch (err) {
+        showToast(err.message, "err");
+      }
+    });
+
+    $("resetAllBtn").addEventListener("click", async () => {
+      if (!confirm("مطمئن هستید؟ کل تاریخچه آهنگ‌های ارسال‌شده و خطاها پاک خواهد شد.")) return;
+      try {
+        await api("/api/state/reset-all", { method: "POST" });
+        showToast("کل تاریخچه ریست شد.", "warn");
+        await refreshStatus();
+        await refreshPreview();
+      } catch (err) {
+        showToast(err.message, "err");
+      }
+    });
+
+    // Boot
+    (async function init() {
+      try {
+        const auth = await api("/api/auth/status");
+        if (auth.authenticated) {
+          await showDashboard();
+        } else {
+          showLogin();
+        }
+      } catch {
+        showLogin();
+      }
+    })();
+  </script>
+</body>
+</html>
