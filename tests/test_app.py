@@ -439,3 +439,90 @@ def test_worker_pause_resume_and_stop(tmp_path: Path, monkeypatch: pytest.Monkey
     worker.wait_until_idle(timeout=5.0)
     assert worker.get_status()["state"] == "idle"
     db.close()
+
+
+def test_parallel_download_workers_order_uniqueness_and_rate_limit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.setenv("ADMIN_PASSWORD", "secret")
+    cfg = ConfigManager(data_dir=tmp_path / "data", temp_dir=tmp_path / "tmp")
+    cfg.update_settings(
+        telegram_bot_token="123:ABC",
+        main_channel_id="@main",
+        download_workers=3,
+        delay_seconds=0.5,
+    )
+    csv_bytes = (
+        "Track URI,Track Name,Artist Name(s),Album Name,Release Date,Duration (ms),ISRC\n"
+        + "\n".join(
+            f"spotify:track:{i},Track {i},Artist {i},Alb,2024-01-01,180000,IS{i}"
+            for i in range(1, 7)
+        )
+    ).encode("utf-8")
+    cfg.csv_path.write_bytes(csv_bytes)
+
+    db = StateDB(cfg.db_path)
+    dl_lock = threading.Lock()
+    active_downloads = 0
+    max_concurrent_downloads = 0
+    downloaded_rows: list[int] = []
+    sent_rows: list[int] = []
+    send_timestamps: list[float] = []
+
+    def parallel_downloader(item: TrackItem, *, temp_root: Path, bitrate: str, cookies_path):
+        nonlocal active_downloads, max_concurrent_downloads
+        with dl_lock:
+            active_downloads += 1
+            max_concurrent_downloads = max(max_concurrent_downloads, active_downloads)
+            downloaded_rows.append(item.row_number)
+        try:
+            time.sleep(0.25)
+            work_dir = temp_root / f"pdl_{item.row_number}"
+            work_dir.mkdir(parents=True, exist_ok=True)
+            mp3 = work_dir / "t.mp3"
+            mp3.write_bytes(b"MP3" * 20)
+            return DownloadedAudio(
+                work_dir=work_dir,
+                mp3_path=mp3,
+                thumbnail_path=None,
+                file_size_bytes=60,
+                duration_seconds=180,
+                source_url="https://youtube.com/watch?v=1",
+                matched_title=item.track_name,
+            )
+        finally:
+            with dl_lock:
+                active_downloads -= 1
+
+    def ordered_sender(*, bot_token, main_channel_id, large_channel_id, size_threshold_mb, item, audio, stop_event):
+        sent_rows.append(item.row_number)
+        send_timestamps.append(time.monotonic())
+        from app.telegram_sender import SendResult
+        return SendResult(target_channel="main", chat_id=main_channel_id, message_id=item.row_number, file_size_bytes=60)
+
+    worker = JobWorker(cfg, db, downloader_fn=parallel_downloader, sender_fn=ordered_sender)
+    app = create_app(config_manager=cfg, db=db, worker=worker)
+    client = TestClient(app)
+    assert client.post("/api/login", json={"password": "secret"}).status_code == 200
+
+    # Verify download_workers setting persists through API
+    cfg_resp = client.post("/api/config", json={"download_workers": 3, "delay_seconds": 0.5})
+    assert cfg_resp.status_code == 200
+    assert cfg_resp.json()["download_workers"] == 3
+
+    assert client.post("/api/job/start", json={"start_row": 1, "end_row": 6}).status_code == 200
+    worker.wait_until_idle(timeout=15.0)
+
+    # Every row downloaded exactly once, no misses, parallel concurrency > 1
+    assert sorted(downloaded_rows) == [1, 2, 3, 4, 5, 6]
+    assert len(downloaded_rows) == 6
+    assert max_concurrent_downloads >= 2
+
+    # Sent in strict CSV order and spaced by >= ~0.5s
+    assert sent_rows == [1, 2, 3, 4, 5, 6]
+    for i in range(1, len(send_timestamps)):
+        assert send_timestamps[i] - send_timestamps[i - 1] >= 0.45
+
+    # All temporary files cleaned up
+    assert list(cfg.temp_dir.iterdir()) == []
+    db.close()

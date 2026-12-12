@@ -27,6 +27,7 @@ class AppSettings:
     audio_bitrate: str = "320"
     delay_seconds: float = 3.5
     size_threshold_mb: float = 20.0
+    download_workers: int = 3
     cookies_enabled: bool = True
     csv_filename: str = ""
 
@@ -48,6 +49,7 @@ class AppSettings:
             "audio_bitrate": self.audio_bitrate,
             "delay_seconds": self.delay_seconds,
             "size_threshold_mb": self.size_threshold_mb,
+            "download_workers": self.download_workers,
             "cookies_enabled": self.cookies_enabled,
             "cookies_exists": cookies_exists,
             "csv_filename": self.csv_filename,
@@ -87,6 +89,10 @@ class ConfigManager:
             threshold = float(os.environ.get("SIZE_THRESHOLD_MB", "20.0"))
         except ValueError:
             threshold = 20.0
+        try:
+            workers = int(os.environ.get("DOWNLOAD_WORKERS", "3"))
+        except ValueError:
+            workers = 3
 
         return AppSettings(
             telegram_bot_token=os.environ.get("TELEGRAM_BOT_TOKEN", "").strip(),
@@ -95,6 +101,7 @@ class ConfigManager:
             audio_bitrate=bitrate,
             delay_seconds=max(0.5, min(60.0, delay)),
             size_threshold_mb=max(1.0, min(48.0, threshold)),
+            download_workers=max(1, min(6, workers)),
             cookies_enabled=True,
             csv_filename="",
         )
@@ -122,6 +129,11 @@ class ConfigManager:
         except (TypeError, ValueError):
             threshold = defaults.size_threshold_mb
 
+        try:
+            workers = int(raw.get("download_workers", defaults.download_workers))
+        except (TypeError, ValueError):
+            workers = defaults.download_workers
+
         return AppSettings(
             telegram_bot_token=str(
                 raw.get("telegram_bot_token") or defaults.telegram_bot_token
@@ -135,6 +147,7 @@ class ConfigManager:
             audio_bitrate=bitrate,
             delay_seconds=max(0.5, min(60.0, delay)),
             size_threshold_mb=max(1.0, min(48.0, threshold)),
+            download_workers=max(1, min(6, workers)),
             cookies_enabled=bool(raw.get("cookies_enabled", defaults.cookies_enabled)),
             csv_filename=str(raw.get("csv_filename", "")).strip(),
         )
@@ -170,6 +183,11 @@ class ConfigManager:
                     current["size_threshold_mb"] = max(
                         1.0, min(48.0, float(updates["size_threshold_mb"]))
                     )
+                except (TypeError, ValueError):
+                    pass
+            if "download_workers" in updates and updates["download_workers"] is not None:
+                try:
+                    current["download_workers"] = max(1, min(6, int(updates["download_workers"])))
                 except (TypeError, ValueError):
                     pass
             if "cookies_enabled" in updates and updates["cookies_enabled"] is not None:

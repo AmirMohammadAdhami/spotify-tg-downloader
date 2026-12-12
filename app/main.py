@@ -38,6 +38,7 @@ class ConfigUpdateRequest(BaseModel):
     audio_bitrate: str | None = None
     delay_seconds: float | None = Field(default=None, ge=0.5, le=60.0)
     size_threshold_mb: float | None = Field(default=None, ge=1.0, le=48.0)
+    download_workers: int | None = Field(default=None, ge=1, le=6)
     cookies_enabled: bool | None = None
 
 
@@ -178,6 +179,7 @@ def create_app(
             audio_bitrate=body.audio_bitrate,
             delay_seconds=body.delay_seconds,
             size_threshold_mb=body.size_threshold_mb,
+            download_workers=body.download_workers,
             cookies_enabled=body.cookies_enabled,
         )
         state_db.add_log("INFO", "تنظیمات ذخیره شد.")

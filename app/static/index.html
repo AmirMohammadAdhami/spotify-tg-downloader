@@ -369,6 +369,10 @@
             </select>
           </div>
           <div class="form-row">
+            <label for="workersInput">تعداد ورکر دانلود هم‌زمان</label>
+            <input id="workersInput" type="number" class="ltr" min="1" max="6" step="1" value="3" />
+          </div>
+          <div class="form-row">
             <label for="delayInput">مکث بین هر ارسال (ثانیه)</label>
             <input id="delayInput" type="number" class="ltr" min="0.5" max="60" step="0.5" value="3.5" />
           </div>
@@ -556,6 +560,7 @@
       $("mainChannelInput").value = cfg.main_channel_id || "";
       $("largeChannelInput").value = cfg.large_channel_id || "";
       $("bitrateSelect").value = cfg.audio_bitrate || "320";
+      $("workersInput").value = cfg.download_workers ?? 3;
       $("delayInput").value = cfg.delay_seconds ?? 3.5;
       $("thresholdInput").value = cfg.size_threshold_mb ?? 20;
       $("cookiesEnabledChk").checked = !!cfg.cookies_enabled;
@@ -775,6 +780,7 @@
           main_channel_id: $("mainChannelInput").value.trim(),
           large_channel_id: $("largeChannelInput").value.trim(),
           audio_bitrate: $("bitrateSelect").value,
+          download_workers: parseInt($("workersInput").value || "3", 10),
           delay_seconds: parseFloat($("delayInput").value || "3.5"),
           size_threshold_mb: parseFloat($("thresholdInput").value || "20"),
           cookies_enabled: $("cookiesEnabledChk").checked,

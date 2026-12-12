@@ -1,9 +1,11 @@
-"""Background download & Telegram upload job manager."""
+"""Background download & Telegram upload job manager with parallel download pool."""
 
 from __future__ import annotations
 
 import threading
 import time
+from collections import deque
+from concurrent.futures import Future, ThreadPoolExecutor, TimeoutError as FuturesTimeoutError
 from dataclasses import dataclass
 from typing import Callable
 
@@ -36,7 +38,7 @@ SenderFn = Callable[..., object]
 
 
 class JobWorker:
-    """Coordinates background track processing with pause, resume, stop, and progress reporting."""
+    """Coordinates parallel track downloads with ordered, rate-limited Telegram uploads."""
 
     def __init__(
         self,
@@ -136,10 +138,11 @@ class JobWorker:
             )
             self._thread.start()
 
+        workers = settings.download_workers
         self._log(
             "INFO",
-            f"شروع پردازش ({options.mode}): {len(tracks)} آهنگ در صف ارسال "
-            f"(رد شده قبلی: {skipped_count}).",
+            f"شروع پردازش ({options.mode}) با {workers} ورکر دانلود هم‌زمان: "
+            f"{len(tracks)} آهنگ در صف ارسال (رد شده قبلی: {skipped_count}).",
         )
         return self.get_status()
 
@@ -188,35 +191,97 @@ class JobWorker:
             time.sleep(0.25)
         return not self._stop_event.is_set()
 
+    def _download_worker_task(self, item: TrackItem) -> DownloadedAudio:
+        """Executed inside the download ThreadPoolExecutor for a single unique TrackItem."""
+        if self._stop_event.is_set():
+            raise DownloadError("Stopped by user.")
+
+        settings = self.config.get_settings()
+        cookies_path = self.config.active_cookies_path()
+        audio = self._downloader_fn(
+            item,
+            temp_root=self.config.temp_dir,
+            bitrate=settings.audio_bitrate,
+            cookies_path=cookies_path,
+        )
+        if self._stop_event.is_set():
+            audio.cleanup()
+            raise DownloadError("Stopped by user.")
+        return audio
+
     def _run_loop(self, tracks: list[TrackItem]) -> None:
+        num_workers = max(1, min(6, self.config.get_settings().download_workers))
+        track_iter = iter(enumerate(tracks, start=1))
+        in_flight: deque[tuple[int, TrackItem, Future[DownloadedAudio]]] = deque()
+        last_send_finished_at: float | None = None
+
+        pool = ThreadPoolExecutor(max_workers=num_workers, thread_name_prefix="dl-worker")
         try:
-            for idx, item in enumerate(tracks, start=1):
+            def submit_until_full() -> None:
+                while (
+                    len(in_flight) < num_workers
+                    and not self._stop_event.is_set()
+                    and not self._pause_event.is_set()
+                ):
+                    try:
+                        next_idx, next_item = next(track_iter)
+                    except StopIteration:
+                        break
+                    fut = pool.submit(self._download_worker_task, next_item)
+                    in_flight.append((next_idx, next_item, fut))
+
+            submit_until_full()
+
+            while in_flight:
                 if not self._wait_if_paused():
                     break
                 if self._stop_event.is_set():
                     break
 
-                settings = self.config.get_settings()
-                cookies_path = self.config.active_cookies_path()
-                label = f"[#{item.row_number}] {item.artists_display} - {item.track_name}"
+                # Refill pool if resumed after a pause before popping next item
+                submit_until_full()
 
+                idx, item, fut = in_flight.popleft()
+                # Immediately queue the next track while this track downloads/uploads
+                submit_until_full()
+
+                label = f"[#{item.row_number}] {item.artists_display} - {item.track_name}"
                 with self._lock:
                     self._current_track = label
-                    self._current_step = f"در حال دانلود ({idx}/{len(tracks)})"
+                    self._current_step = (
+                        f"در حال دانلود ({idx}/{len(tracks)} | {num_workers} ورکر هم‌زمان)"
+                    )
 
                 audio: DownloadedAudio | None = None
                 try:
-                    audio = self._downloader_fn(
-                        item,
-                        temp_root=self.config.temp_dir,
-                        bitrate=settings.audio_bitrate,
-                        cookies_path=cookies_path,
-                    )
+                    # Poll future briefly so Stop cancels immediately
+                    while not self._stop_event.is_set():
+                        try:
+                            audio = fut.result(timeout=0.25)
+                            break
+                        except FuturesTimeoutError:
+                            continue
 
-                    if self._stop_event.is_set():
+                    if self._stop_event.is_set() or audio is None:
                         break
                     if not self._wait_if_paused():
                         break
+
+                    settings = self.config.get_settings()
+
+                    # Enforce strictly >= delay_seconds between consecutive Telegram uploads
+                    if last_send_finished_at is not None:
+                        elapsed_since_last = time.monotonic() - last_send_finished_at
+                        remaining_wait = settings.delay_seconds - elapsed_since_last
+                        if remaining_wait > 0:
+                            with self._lock:
+                                self._current_step = (
+                                    f"انتظار {remaining_wait:.1f} ثانیه (محدودیت نرخ تلگرام)..."
+                                )
+                            if not _sleep_interruptible(remaining_wait, self._stop_event):
+                                break
+                            if not self._wait_if_paused():
+                                break
 
                     size_mb = audio.file_size_bytes / (1024 * 1024)
                     target_name = (
@@ -236,6 +301,7 @@ class JobWorker:
                         audio=audio,
                         stop_event=self._stop_event,
                     )
+                    last_send_finished_at = time.monotonic()
 
                     self.db.mark_sent(
                         item,
@@ -274,13 +340,6 @@ class JobWorker:
                     if audio is not None:
                         audio.cleanup()
 
-                # Delay between tracks to avoid Telegram FloodWait
-                if idx < len(tracks) and not self._stop_event.is_set():
-                    with self._lock:
-                        self._current_step = f"انتظار {settings.delay_seconds:.1f} ثانیه (محدودیت نرخ تلگرام)..."
-                    if not _sleep_interruptible(settings.delay_seconds, self._stop_event):
-                        break
-
             if self._stop_event.is_set():
                 self._log("WARNING", "پردازش متوقف شد.")
             else:
@@ -289,6 +348,19 @@ class JobWorker:
                     f"پایان صف ارسال! موفق (اصلی: {self._sent_main_count} | >۲۰MB: {self._sent_large_count}) | ناموفق: {self._failed_count}",
                 )
         finally:
+            # Cancel unstarted futures, wait for running downloads, and clean up any remaining temp dirs
+            for _, _, f in in_flight:
+                f.cancel()
+            pool.shutdown(wait=True, cancel_futures=True)
+            for _, _, f in in_flight:
+                if f.done() and not f.cancelled():
+                    try:
+                        leftover = f.result()
+                        if leftover is not None:
+                            leftover.cleanup()
+                    except Exception:
+                        pass
+
             with self._lock:
                 self._state = "idle"
                 self._pause_event.clear()
