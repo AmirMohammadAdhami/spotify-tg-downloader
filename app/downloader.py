@@ -163,6 +163,7 @@ def _search_youtube(item: TrackItem, cookies_path: Path | None) -> dict[str, Any
         "skip_download": True,
         "noplaylist": True,
         "socket_timeout": 25,
+        "sleep_requests": 0.5,
     }
     if cookies_path and cookies_path.exists():
         ydl_opts["cookiefile"] = str(cookies_path)
@@ -320,7 +321,16 @@ def download_and_prepare_track(
     work_dir.mkdir(parents=True, exist_ok=True)
 
     try:
-        candidate = _search_youtube(item, cookies_path)
+        # Copy cookies per step so yt-dlp's save_cookies() never mutates or truncates the master cookies.txt
+        search_cookies: Path | None = None
+        dl_cookies: Path | None = None
+        if cookies_path and cookies_path.exists():
+            search_cookies = work_dir / "cookies_search.txt"
+            dl_cookies = work_dir / "cookies_dl.txt"
+            shutil.copy2(cookies_path, search_cookies)
+            shutil.copy2(cookies_path, dl_cookies)
+
+        candidate = _search_youtube(item, search_cookies)
         video_id = candidate.get("id") or ""
         video_url = candidate.get("url") or (
             f"https://www.youtube.com/watch?v={video_id}" if video_id else ""
@@ -343,6 +353,7 @@ def download_and_prepare_track(
             "retries": 3,
             "fragment_retries": 3,
             "socket_timeout": 30,
+            "sleep_requests": 0.5,
             "postprocessors": [
                 {
                     "key": "FFmpegExtractAudio",
@@ -351,8 +362,8 @@ def download_and_prepare_track(
                 }
             ],
         }
-        if cookies_path and cookies_path.exists():
-            ydl_opts["cookiefile"] = str(cookies_path)
+        if dl_cookies and dl_cookies.exists():
+            ydl_opts["cookiefile"] = str(dl_cookies)
 
         with yt_dlp.YoutubeDL(ydl_opts) as ydl:
             ydl.download([video_url])

@@ -214,6 +214,7 @@ class JobWorker:
         track_iter = iter(enumerate(tracks, start=1))
         in_flight: deque[tuple[int, TrackItem, Future[DownloadedAudio]]] = deque()
         last_send_finished_at: float | None = None
+        consecutive_bot_blocks = 0
 
         pool = ThreadPoolExecutor(max_workers=num_workers, thread_name_prefix="dl-worker")
         try:
@@ -319,6 +320,7 @@ class JobWorker:
                         "SUCCESS",
                         f"ارسال شد ({res.target_channel}, {size_mb:.1f} MB): {label}",
                     )
+                    consecutive_bot_blocks = 0
                 except TelegramConfigError as exc:
                     msg = str(exc)
                     with self._lock:
@@ -336,6 +338,24 @@ class JobWorker:
                         self._failed_count += 1
                         self._last_error = f"{label}: {err_msg}"
                     self._log("ERROR", f"ناموفق {label} -> {err_msg}")
+
+                    low_err = err_msg.lower()
+                    if "sign in to confirm" in low_err or "not a bot" in low_err:
+                        consecutive_bot_blocks += 1
+                        if consecutive_bot_blocks >= 3:
+                            with self._lock:
+                                if self._state == "running":
+                                    self._pause_event.set()
+                                    self._state = "paused"
+                                    self._pause_started_at = time.monotonic()
+                                    self._current_step = "متوقف موقت: نیاز به cookies.txt جدید"
+                            self._log(
+                                "WARNING",
+                                "یوتیوب ۳ بار پیاپی خطای Bot Check داد. صف خودکار Pause شد — لطفاً cookies.txt جدید (از پنجره Incognito) آپلود کرده و دکمه Resume را بزنید.",
+                            )
+                            consecutive_bot_blocks = 0
+                    else:
+                        consecutive_bot_blocks = 0
                 finally:
                     if audio is not None:
                         audio.cleanup()

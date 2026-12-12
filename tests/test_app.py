@@ -526,3 +526,92 @@ def test_parallel_download_workers_order_uniqueness_and_rate_limit(
     # All temporary files cleaned up
     assert list(cfg.temp_dir.iterdir()) == []
     db.close()
+
+
+def test_bot_block_auto_pauses_after_three_consecutive_errors(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.setenv("ADMIN_PASSWORD", "secret")
+    cfg = ConfigManager(data_dir=tmp_path / "data", temp_dir=tmp_path / "tmp")
+    cfg.update_settings(
+        telegram_bot_token="123:ABC",
+        main_channel_id="@main",
+        download_workers=1,
+        delay_seconds=0.5,
+    )
+    csv_bytes = (
+        "Track URI,Track Name,Artist Name(s),Album Name,Release Date,Duration (ms),ISRC\n"
+        + "\n".join(
+            f"spotify:track:{i},Track {i},Artist {i},Alb,2024-01-01,180000,IS{i}"
+            for i in range(1, 6)
+        )
+    ).encode("utf-8")
+    cfg.csv_path.write_bytes(csv_bytes)
+    db = StateDB(cfg.db_path)
+
+    def bot_blocked_downloader(item: TrackItem, *, temp_root: Path, bitrate: str, cookies_path):
+        raise DownloadError("ERROR: [youtube] xyz: Sign in to confirm you’re not a bot.")
+
+    worker = JobWorker(cfg, db, downloader_fn=bot_blocked_downloader)
+    app = create_app(config_manager=cfg, db=db, worker=worker)
+    client = TestClient(app)
+    assert client.post("/api/login", json={"password": "secret"}).status_code == 200
+    assert client.post("/api/job/start", json={"start_row": 1, "end_row": 5}).status_code == 200
+
+    # Wait briefly until worker auto-pauses after 3 consecutive bot-block errors
+    deadline = time.monotonic() + 5.0
+    while time.monotonic() < deadline:
+        st = worker.get_status()
+        if st["state"] == "paused":
+            break
+        time.sleep(0.05)
+
+    assert worker.get_status()["state"] == "paused"
+    assert worker.get_status()["failed_count"] == 3
+
+    client.post("/api/job/stop")
+    worker.wait_until_idle(timeout=5.0)
+    db.close()
+
+
+def test_downloader_isolates_master_cookies_file(tmp_path: Path):
+    master_cookies = tmp_path / "cookies.txt"
+    original_content = "# Netscape HTTP Cookie File\n.youtube.com\tTRUE\t/\tTRUE\t0\tSID\tabc\n"
+    master_cookies.write_text(original_content, encoding="utf-8")
+
+    observed_cookiefiles: list[Path] = []
+
+    class FakeYDL:
+        def __init__(self, opts):
+            cf = opts.get("cookiefile")
+            if cf:
+                p = Path(cf)
+                observed_cookiefiles.append(p)
+                # Simulate yt-dlp truncating/mutating cookiefile on exit
+                p.write_text("# mutated", encoding="utf-8")
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def extract_info(self, q, download=False):
+            return {"entries": [{"id": "vid1", "title": "Song", "duration": 240, "channel": "Artist - Topic"}]}
+
+        def download(self, urls):
+            raise DownloadError("stop after checking cookiefile")
+
+    with patch("app.downloader.yt_dlp.YoutubeDL", FakeYDL):
+        from app.downloader import download_and_prepare_track
+
+        with pytest.raises(DownloadError):
+            download_and_prepare_track(
+                _sample_item(),
+                temp_root=tmp_path / "tmp",
+                cookies_path=master_cookies,
+            )
+
+    assert len(observed_cookiefiles) == 2
+    assert all(p != master_cookies for p in observed_cookiefiles)
+    assert master_cookies.read_text(encoding="utf-8") == original_content
