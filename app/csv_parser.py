@@ -23,6 +23,7 @@ class TrackItem:
     duration_ms: int
     isrc: str
     raw_row: dict[str, str]
+    cover_url: str = ""
 
     @property
     def artists_display(self) -> str:

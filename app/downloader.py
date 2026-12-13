@@ -199,6 +199,21 @@ def _search_youtube(item: TrackItem, cookies_path: Path | None) -> dict[str, Any
     raise DownloadError("No matching audio found on YouTube.")
 
 
+def _fetch_cover_from_url(url: str, dest_path: Path) -> bool:
+    """Best-effort download of an image URL (e.g. Deezer/iTunes cover art)."""
+    if not url:
+        return False
+    try:
+        with httpx.Client(timeout=8.0, follow_redirects=True) as client:
+            resp = client.get(url)
+            if resp.status_code == 200 and resp.content:
+                dest_path.write_bytes(resp.content)
+                return True
+    except Exception:
+        return False
+    return False
+
+
 def _fetch_spotify_cover(track_id: str, dest_path: Path) -> bool:
     """Best-effort fetch of official square cover art via Spotify's public oEmbed API."""
     if not track_id:
@@ -390,10 +405,13 @@ def download_and_prepare_track(
                 raise DownloadError("MP3 conversion failed (output file missing).")
             mp3_path = mp3_candidates[0]
 
-        # Cover art: prefer Spotify oEmbed square cover, fallback to yt-dlp thumbnail
+        # Cover art: prefer direct cover_url, then Spotify oEmbed, then yt-dlp thumbnail
         raw_cover: Path | None = None
+        direct_cover_raw = work_dir / "direct_cover_raw"
         spotify_cover_raw = work_dir / "spotify_cover_raw"
-        if _fetch_spotify_cover(item.track_id, spotify_cover_raw):
+        if item.cover_url and _fetch_cover_from_url(item.cover_url, direct_cover_raw):
+            raw_cover = direct_cover_raw
+        elif _fetch_spotify_cover(item.track_id, spotify_cover_raw):
             raw_cover = spotify_cover_raw
         else:
             for ext in ("jpg", "jpeg", "png", "webp"):

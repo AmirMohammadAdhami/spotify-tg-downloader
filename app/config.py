@@ -30,8 +30,14 @@ class AppSettings:
     download_workers: int = 3
     cookies_enabled: bool = True
     csv_filename: str = ""
+    backup_csv_filename: str = ""
 
-    def to_public_dict(self, cookies_exists: bool, csv_exists: bool) -> dict:
+    def to_public_dict(
+        self,
+        cookies_exists: bool,
+        csv_exists: bool,
+        backup_csv_exists: bool = False,
+    ) -> dict:
         """Return settings safe to expose to the frontend UI."""
         token = self.telegram_bot_token.strip()
         if len(token) > 10:
@@ -54,6 +60,8 @@ class AppSettings:
             "cookies_exists": cookies_exists,
             "csv_filename": self.csv_filename,
             "csv_exists": csv_exists,
+            "backup_csv_filename": self.backup_csv_filename,
+            "backup_csv_exists": backup_csv_exists,
         }
 
 
@@ -71,6 +79,7 @@ class ConfigManager:
         self.config_path = self.data_dir / "config.json"
         self.db_path = self.data_dir / "state.db"
         self.csv_path = self.data_dir / "current.csv"
+        self.backup_csv_path = self.data_dir / "backup.csv"
         self.cookies_path = self.data_dir / "cookies.txt"
         self.secret_path = self.data_dir / ".session_secret"
 
@@ -104,6 +113,7 @@ class ConfigManager:
             download_workers=max(1, min(6, workers)),
             cookies_enabled=True,
             csv_filename="",
+            backup_csv_filename="",
         )
 
     def _load(self) -> AppSettings:
@@ -150,6 +160,7 @@ class ConfigManager:
             download_workers=max(1, min(6, workers)),
             cookies_enabled=bool(raw.get("cookies_enabled", defaults.cookies_enabled)),
             csv_filename=str(raw.get("csv_filename", "")).strip(),
+            backup_csv_filename=str(raw.get("backup_csv_filename", "")).strip(),
         )
 
     def get_settings(self) -> AppSettings:
@@ -194,6 +205,8 @@ class ConfigManager:
                 current["cookies_enabled"] = bool(updates["cookies_enabled"])
             if "csv_filename" in updates and updates["csv_filename"] is not None:
                 current["csv_filename"] = str(updates["csv_filename"]).strip()
+            if "backup_csv_filename" in updates and updates["backup_csv_filename"] is not None:
+                current["backup_csv_filename"] = str(updates["backup_csv_filename"]).strip()
 
             self._settings = AppSettings(**current)
             self.config_path.write_text(

@@ -15,6 +15,8 @@ import pytest
 from fastapi.testclient import TestClient
 from PIL import Image
 
+from app.artist_fetcher import ArtistDiscoveryResult, fetch_artists_tracks
+from app.backup_matcher import parse_backup_csv_file
 from app.config import ConfigManager
 from app.csv_parser import TrackItem, filter_tracks, parse_csv_file, parse_csv_text
 from app.db import StateDB
@@ -35,6 +37,7 @@ from app.worker import JobWorker
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 REAL_CSV = REPO_ROOT / "Liked_Songs.csv"
+REAL_BACKUP_CSV = REPO_ROOT / "backup-2026-12-13_14-31-44-tracks.csv"
 
 
 def _sample_item(row: int = 1, uri: str = "spotify:track:abc", name: str = "Taskhir", artist: str = "Fadaei", dur_ms: int = 240000) -> TrackItem:
@@ -52,6 +55,7 @@ def _sample_item(row: int = 1, uri: str = "spotify:track:abc", name: str = "Task
     )
 
 
+@pytest.mark.skipif(not REAL_CSV.exists(), reason="Liked_Songs.csv not present in workspace")
 def test_parse_real_liked_songs_csv():
     assert REAL_CSV.exists(), "Liked_Songs.csv missing in workspace"
     tracks = parse_csv_file(REAL_CSV)
@@ -643,3 +647,232 @@ def test_pot_provider_env_wired_into_ydl_opts_and_config(
         assert r.json()["pot_provider_configured"] is True
         assert r.json()["pot_provider_ok"] is True
     db.close()
+
+
+def test_parse_real_backup_csv_and_matching():
+    assert REAL_BACKUP_CSV.exists(), "Real backup CSV missing"
+    idx = parse_backup_csv_file(REAL_BACKUP_CSV)
+    assert idx.total_tracks == 3354
+    assert idx.unique_artist_count == 1361
+
+    # Exact and feat-stripped matching
+    assert idx.contains("Marize Ham", "Hiphopologist;Ashkan Kagan;Sogand") is True
+    assert idx.contains("TKN", "ROSALÍA") is True
+    assert idx.contains("TKN (feat. Travis Scott)", "ROSALÍA, Travis Scott") is True
+
+    # Same title by DIFFERENT artist must NOT match
+    assert idx.contains("Ghost", "NonExistent Artist 999") is False
+    assert idx.contains("Ghost", "Justin Bieber") is True
+    assert idx.contains("Ghost", "Lenna;SamanBeats") is True
+
+    # Different Persian artist names sharing prefix must NOT match
+    assert idx.contains("PLAYBOYCARTI", "Ali") is False
+
+
+def test_backup_csv_upload_preview_and_filtered_job(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setenv("ADMIN_PASSWORD", "secret")
+    cfg = ConfigManager(data_dir=tmp_path / "data", temp_dir=tmp_path / "tmp")
+    cfg.update_settings(telegram_bot_token="123:ABC", main_channel_id="@main", delay_seconds=0.5)
+    db = StateDB(cfg.db_path)
+
+    sent_titles: list[str] = []
+
+    def mock_dl(item: TrackItem, *, temp_root: Path, bitrate: str, cookies_path):
+        wd = temp_root / f"b_{item.row_number}"
+        wd.mkdir(parents=True, exist_ok=True)
+        mp3 = wd / "a.mp3"
+        mp3.write_bytes(b"MP3" * 20)
+        return DownloadedAudio(
+            work_dir=wd,
+            mp3_path=mp3,
+            thumbnail_path=None,
+            file_size_bytes=60,
+            duration_seconds=180,
+            source_url="https://youtube.com/watch?v=1",
+            matched_title=item.track_name,
+        )
+
+    def mock_send(*, bot_token, main_channel_id, large_channel_id, size_threshold_mb, item, audio, stop_event):
+        sent_titles.append(item.track_name)
+        from app.telegram_sender import SendResult
+        return SendResult(target_channel="main", chat_id=main_channel_id, message_id=item.row_number, file_size_bytes=60)
+
+    worker = JobWorker(cfg, db, downloader_fn=mock_dl, sender_fn=mock_send)
+    app = create_app(config_manager=cfg, db=db, worker=worker)
+    client = TestClient(app)
+    assert client.post("/api/login", json={"password": "secret"}).status_code == 200
+
+    # Upload backup CSV with 2 songs
+    backup_bytes = (
+        "Track Name,Artist Name(s)\n"
+        '"Taskhir","Fadaei"\n'
+        '"Not Afraid","Eminem"\n'
+    ).encode("utf-8")
+    b_up = client.post("/api/upload-backup-csv", files={"file": ("backup.csv", backup_bytes, "text/csv")})
+    assert b_up.status_code == 200
+    assert b_up.json()["total_tracks"] == 2
+
+    # Upload Liked_Songs CSV with 3 songs (2 already in backup, 1 brand new)
+    liked_bytes = (
+        "Track URI,Track Name,Artist Name(s),Album Name,Release Date,Duration (ms),ISRC\n"
+        'spotify:track:1,"Taskhir","Fadaei","Taskhir",2022-12-16,242742,IS1\n'
+        'spotify:track:2,"Not Afraid","Eminem","Recovery",2010-01-01,240000,IS2\n'
+        'spotify:track:3,"Azadi","Fadaei","Rend",2026-01-05,180338,IS3\n'
+    ).encode("utf-8")
+    assert client.post("/api/upload-csv", files={"file": ("Liked_Songs.csv", liked_bytes, "text/csv")}).status_code == 200
+
+    prev = client.get("/api/csv/preview?exclude_backup=true&skip_sent=true").json()
+    assert prev["skipped_in_backup"] == 2
+    assert prev["ready_to_send"] == 1
+
+    assert client.post("/api/job/start", json={"exclude_backup": True, "skip_sent": True}).status_code == 200
+    worker.wait_until_idle(timeout=10.0)
+    assert sent_titles == ["Azadi"]
+    db.close()
+
+
+def test_backup_artists_list_discover_and_start_15_days(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.setenv("ADMIN_PASSWORD", "secret")
+    cfg = ConfigManager(data_dir=tmp_path / "data", temp_dir=tmp_path / "tmp")
+    cfg.update_settings(telegram_bot_token="123:ABC", main_channel_id="@main", delay_seconds=0.5)
+    db = StateDB(cfg.db_path)
+
+    sent_tracks: list[str] = []
+
+    def mock_dl(item: TrackItem, *, temp_root: Path, bitrate: str, cookies_path):
+        wd = temp_root / f"art_{item.row_number}"
+        wd.mkdir(parents=True, exist_ok=True)
+        mp3 = wd / "a.mp3"
+        mp3.write_bytes(b"MP3" * 20)
+        return DownloadedAudio(
+            work_dir=wd,
+            mp3_path=mp3,
+            thumbnail_path=None,
+            file_size_bytes=60,
+            duration_seconds=180,
+            source_url="https://youtube.com/watch?v=1",
+            matched_title=item.track_name,
+        )
+
+    def mock_send(*, bot_token, main_channel_id, large_channel_id, size_threshold_mb, item, audio, stop_event):
+        sent_tracks.append(item.track_name)
+        from app.telegram_sender import SendResult
+        return SendResult(target_channel="main", chat_id=main_channel_id, message_id=item.row_number, file_size_bytes=60)
+
+    def mock_artist_fetcher(artists: list[str], *, recent_days: int | None = None):
+        return ArtistDiscoveryResult(
+            tracks=[
+                _sample_item(1, "deezer:track:100", "Marize Ham", "Hiphopologist;Ashkan Kagan"),
+                _sample_item(2, "deezer:track:200", "Brand New 15d Song", "Hiphopologist"),
+            ],
+            artist_errors=[],
+        )
+
+    worker = JobWorker(cfg, db, downloader_fn=mock_dl, sender_fn=mock_send)
+    app = create_app(
+        config_manager=cfg,
+        db=db,
+        worker=worker,
+        artist_fetcher_fn=mock_artist_fetcher,
+    )
+    client = TestClient(app)
+    assert client.post("/api/login", json={"password": "secret"}).status_code == 200
+
+    # Upload real backup CSV
+    assert client.post(
+        "/api/upload-backup-csv",
+        files={"file": ("backup.csv", REAL_BACKUP_CSV.read_bytes(), "text/csv")},
+    ).status_code == 200
+
+    # Search artist list from backup
+    res_artists = client.get("/api/backup/artists?q=Hiphop").json()
+    assert res_artists["backup_csv_exists"] is True
+    assert any(a["name"] == "Hiphopologist" and a["track_count"] == 115 for a in res_artists["artists"])
+
+    # Discover recent 15 days -> existing backup track excluded, new track ready
+    disc = client.post(
+        "/api/artists/discover",
+        json={"artists": ["Hiphopologist"], "recent_days": 15, "exclude_backup": True, "skip_sent": True},
+    )
+    assert disc.status_code == 200
+    djson = disc.json()
+    assert djson["total_found"] == 2
+    assert djson["skipped_in_backup"] == 1
+    assert djson["ready_count"] == 1
+    assert djson["tracks"][0]["status"] == "in_backup"
+    assert djson["tracks"][1]["status"] == "ready"
+
+    # Start downloading only the new track
+    st = client.post(
+        "/api/artists/start",
+        json={"artists": ["Hiphopologist"], "recent_days": 15, "exclude_backup": True, "skip_sent": True},
+    )
+    assert st.status_code == 200
+    worker.wait_until_idle(timeout=10.0)
+    assert sent_tracks == ["Brand New 15d Song"]
+    db.close()
+
+
+def test_artist_fetcher_deezer_recent_and_dedup():
+    from datetime import datetime, timedelta, timezone
+
+    today = datetime.now(timezone.utc).date()
+    recent_date = (today - timedelta(days=3)).isoformat()
+    old_date = (today - timedelta(days=60)).isoformat()
+
+    class FakeDeezerClient:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def get(self, url, params=None):
+            req = httpx.Request("GET", url)
+            if "/search/artist" in url:
+                return httpx.Response(200, request=req, json={"data": [{"id": 77, "name": "Fadaei", "nb_fan": 50000}]})
+            if "/artist/77/albums" in url:
+                return httpx.Response(
+                    200,
+                    request=req,
+                    json={
+                        "data": [
+                            {"id": 10, "title": "New Single", "release_date": recent_date, "record_type": "single", "cover_xl": "https://img/10.jpg"},
+                            {"id": 11, "title": "New Album", "release_date": recent_date, "record_type": "album", "cover_xl": "https://img/11.jpg"},
+                            {"id": 12, "title": "Old Album", "release_date": old_date, "record_type": "album", "cover_xl": "https://img/12.jpg"},
+                        ]
+                    },
+                )
+            if "/album/10/tracks" in url:
+                return httpx.Response(
+                    200,
+                    request=req,
+                    json={"data": [{"id": 1001, "title": "Taskhir", "duration": 240, "artist": {"name": "Fadaei"}}]},
+                )
+            if "/album/11/tracks" in url:
+                return httpx.Response(
+                    200,
+                    request=req,
+                    json={
+                        "data": [
+                            {"id": 1002, "title": "Taskhir (Explicit)", "duration": 240, "artist": {"name": "Fadaei"}},
+                            {"id": 1003, "title": "Azadi", "duration": 180, "artist": {"name": "Fadaei"}},
+                        ]
+                    },
+                )
+            return httpx.Response(404, request=req, json={})
+
+    with patch("app.artist_fetcher.httpx.Client", FakeDeezerClient):
+        res = fetch_artists_tracks(["Fadaei"], recent_days=15)
+
+    assert not res.artist_errors
+    names = {t.track_name for t in res.tracks}
+    # Old album excluded; "Taskhir" & "Taskhir (Explicit)" deduplicated into 1 track
+    assert len(res.tracks) == 2
+    assert "Azadi" in names
+    assert any("Taskhir" in n for n in names)

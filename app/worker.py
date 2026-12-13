@@ -9,6 +9,7 @@ from concurrent.futures import Future, ThreadPoolExecutor, TimeoutError as Futur
 from dataclasses import dataclass
 from typing import Callable
 
+from app.backup_matcher import parse_backup_csv_file
 from app.config import ConfigManager
 from app.csv_parser import TrackItem, filter_tracks, parse_csv_file
 from app.db import StateDB
@@ -30,7 +31,8 @@ class JobFilterOptions:
     limit: int | None = None
     search: str = ""
     skip_sent: bool = True
-    mode: str = "csv"  # "csv" or "retry_failed"
+    exclude_backup: bool = True
+    mode: str = "csv"  # "csv", "retry_failed", or "artist"
 
 
 DownloaderFn = Callable[..., DownloadedAudio]
@@ -77,7 +79,14 @@ class JobWorker:
     def _log(self, level: str, message: str) -> None:
         self.db.add_log(level, message)
 
-    def start(self, options: JobFilterOptions) -> dict:
+    def start(
+        self,
+        options: JobFilterOptions,
+        *,
+        custom_tracks: list[TrackItem] | None = None,
+        custom_matched: int | None = None,
+        custom_skipped: int = 0,
+    ) -> dict:
         with self._lock:
             if self._thread and self._thread.is_alive():
                 raise RuntimeError("A job is already running or paused.")
@@ -88,7 +97,15 @@ class JobWorker:
             if not settings.main_channel_id.strip():
                 raise ValueError("ابتدا آیدی چنل اصلی (Main Channel ID) را در تنظیمات ذخیره کنید.")
 
-            if options.mode == "retry_failed":
+            if options.mode == "artist":
+                tracks = list(custom_tracks or [])
+                if options.limit and options.limit > 0:
+                    tracks = tracks[: options.limit]
+                if not tracks:
+                    raise ValueError("هیچ آهنگ جدیدی برای ارسال پیدا نشد.")
+                matched_count = custom_matched if custom_matched is not None else len(tracks) + custom_skipped
+                skipped_count = custom_skipped
+            elif options.mode == "retry_failed":
                 tracks = self.db.get_failed_track_items()
                 if not tracks:
                     raise ValueError("هیچ آهنگ ناموفقی برای تلاش مجدد وجود ندارد.")
@@ -105,13 +122,22 @@ class JobWorker:
                     all_tracks,
                     start_row=options.start_row,
                     end_row=options.end_row,
-                    limit=options.limit,
+                    limit=None,
                     search=options.search,
                     skip_uris=sent_uris,
                 )
                 tracks = preview.to_process
                 matched_count = preview.matched_range_search
                 skipped_count = preview.skipped_already_sent
+
+                if options.exclude_backup and self.config.backup_csv_path.exists():
+                    backup_idx = parse_backup_csv_file(self.config.backup_csv_path)
+                    filtered_tracks = [t for t in tracks if not backup_idx.contains_item(t)]
+                    skipped_count += len(tracks) - len(filtered_tracks)
+                    tracks = filtered_tracks
+
+                if options.limit and options.limit > 0:
+                    tracks = tracks[: options.limit]
                 if not tracks:
                     raise ValueError("با فیلتر انتخاب‌شده هیچ آهنگ جدیدی برای ارسال وجود ندارد.")
 

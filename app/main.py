@@ -9,15 +9,17 @@ import json
 import os
 import time
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from fastapi import Depends, FastAPI, File, HTTPException, Query, Request, Response, UploadFile
 from fastapi.responses import HTMLResponse, JSONResponse
 import httpx
 from pydantic import BaseModel, Field
 
+from app.artist_fetcher import ArtistDiscoveryResult, fetch_artists_tracks
+from app.backup_matcher import BackupIndex, parse_backup_csv_bytes, parse_backup_csv_file
 from app.config import ConfigManager
-from app.csv_parser import filter_tracks, parse_csv_bytes, parse_csv_file
+from app.csv_parser import TrackItem, filter_tracks, parse_csv_bytes, parse_csv_file
 from app.db import StateDB
 from app.telegram_sender import TelegramConfigError, test_telegram_setup
 from app.worker import JobFilterOptions, JobWorker
@@ -55,9 +57,21 @@ class StartJobRequest(BaseModel):
     limit: int | None = Field(default=None, ge=1)
     search: str = ""
     skip_sent: bool = True
+    exclude_backup: bool = True
 
 
 class RetryFailedRequest(BaseModel):
+    limit: int | None = Field(default=None, ge=1)
+
+
+class ArtistDiscoverRequest(BaseModel):
+    artists: list[str] = Field(default_factory=list)
+    recent_days: int | None = Field(default=None, ge=1, le=3650)
+    exclude_backup: bool = True
+    skip_sent: bool = True
+
+
+class ArtistStartRequest(ArtistDiscoverRequest):
     limit: int | None = Field(default=None, ge=1)
 
 
@@ -86,6 +100,7 @@ def create_app(
     config_manager: ConfigManager | None = None,
     db: StateDB | None = None,
     worker: JobWorker | None = None,
+    artist_fetcher_fn: Callable[..., ArtistDiscoveryResult] = fetch_artists_tracks,
 ) -> FastAPI:
     cfg = config_manager or ConfigManager()
     state_db = db or StateDB(cfg.db_path)
@@ -96,6 +111,7 @@ def create_app(
     app.state.config = cfg
     app.state.db = state_db
     app.state.worker = job_worker
+    app.state.last_artist_discovery = None
 
     def require_auth(request: Request) -> None:
         cookie = request.cookies.get(SESSION_COOKIE_NAME)
@@ -109,6 +125,14 @@ def create_app(
             return len(parse_csv_file(cfg.csv_path))
         except Exception:
             return 0
+
+    def _load_backup_index() -> BackupIndex | None:
+        if not cfg.backup_csv_path.exists():
+            return None
+        try:
+            return parse_backup_csv_file(cfg.backup_csv_path)
+        except Exception:
+            return None
 
     def _seed_csv_path() -> Path | None:
         seed_env = os.environ.get("SEED_CSV_PATH", "").strip()
@@ -161,11 +185,15 @@ def create_app(
     @app.get("/api/config", dependencies=[Depends(require_auth)])
     def get_config() -> dict[str, Any]:
         settings = cfg.get_settings()
+        backup_idx = _load_backup_index()
         data = settings.to_public_dict(
             cookies_exists=cfg.cookies_path.exists(),
             csv_exists=cfg.csv_path.exists(),
+            backup_csv_exists=backup_idx is not None,
         )
         data["csv_total_tracks"] = _csv_count()
+        data["backup_total_tracks"] = backup_idx.total_tracks if backup_idx else 0
+        data["backup_unique_artists"] = backup_idx.unique_artist_count if backup_idx else 0
         data["seed_csv_available"] = _seed_csv_path() is not None
         data["is_default_password"] = cfg.is_default_password()
 
@@ -195,11 +223,15 @@ def create_app(
             cookies_enabled=body.cookies_enabled,
         )
         state_db.add_log("INFO", "تنظیمات ذخیره شد.")
+        backup_idx = _load_backup_index()
         data = updated.to_public_dict(
             cookies_exists=cfg.cookies_path.exists(),
             csv_exists=cfg.csv_path.exists(),
+            backup_csv_exists=backup_idx is not None,
         )
         data["csv_total_tracks"] = _csv_count()
+        data["backup_total_tracks"] = backup_idx.total_tracks if backup_idx else 0
+        data["backup_unique_artists"] = backup_idx.unique_artist_count if backup_idx else 0
         return data
 
     @app.post("/api/test-telegram", dependencies=[Depends(require_auth)])
@@ -279,6 +311,7 @@ def create_app(
         limit: int | None = Query(default=None, ge=1),
         search: str = Query(default=""),
         skip_sent: bool = Query(default=True),
+        exclude_backup: bool = Query(default=True),
     ) -> dict[str, Any]:
         if not cfg.csv_path.exists():
             return {
@@ -286,6 +319,7 @@ def create_app(
                 "total_in_csv": 0,
                 "matched_range_search": 0,
                 "skipped_already_sent": 0,
+                "skipped_in_backup": 0,
                 "ready_to_send": 0,
                 "sample": [],
             }
@@ -295,16 +329,29 @@ def create_app(
             tracks,
             start_row=start_row,
             end_row=end_row,
-            limit=limit,
+            limit=None,
             search=search,
             skip_uris=sent_uris,
         )
+        pending = preview.to_process
+        skipped_in_backup = 0
+        if exclude_backup:
+            backup_idx = _load_backup_index()
+            if backup_idx is not None:
+                filtered = [t for t in pending if not backup_idx.contains_item(t)]
+                skipped_in_backup = len(pending) - len(filtered)
+                pending = filtered
+
+        if limit is not None and limit > 0:
+            pending = pending[:limit]
+
         return {
             "csv_exists": True,
             "total_in_csv": preview.total_in_csv,
             "matched_range_search": preview.matched_range_search,
             "skipped_already_sent": preview.skipped_already_sent,
-            "ready_to_send": len(preview.to_process),
+            "skipped_in_backup": skipped_in_backup,
+            "ready_to_send": len(pending),
             "sample": [
                 {
                     "row_number": t.row_number,
@@ -312,9 +359,191 @@ def create_app(
                     "artist_names": t.artists_display,
                     "duration_seconds": t.duration_seconds,
                 }
-                for t in preview.to_process[:5]
+                for t in pending[:5]
             ],
         }
+
+    @app.post("/api/upload-backup-csv", dependencies=[Depends(require_auth)])
+    async def upload_backup_csv(file: UploadFile = File(...)) -> dict[str, Any]:
+        content = await file.read()
+        if not content:
+            raise HTTPException(status_code=400, detail="فایل بکاپ خالی است.")
+        try:
+            idx = parse_backup_csv_bytes(content)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        tmp_path = cfg.data_dir / "backup.csv.tmp"
+        tmp_path.write_bytes(content)
+        tmp_path.replace(cfg.backup_csv_path)
+        app.state.last_artist_discovery = None
+
+        filename = Path(file.filename or "backup.csv").name
+        cfg.update_settings(backup_csv_filename=filename)
+        state_db.add_log(
+            "INFO",
+            f"فایل دیتابیس بکاپ آپلود شد: {filename} ({idx.total_tracks} آهنگ، {idx.unique_artist_count} آرتیست)",
+        )
+        return {
+            "backup_csv_filename": filename,
+            "total_tracks": idx.total_tracks,
+            "unique_artists": idx.unique_artist_count,
+        }
+
+    @app.delete("/api/backup-csv", dependencies=[Depends(require_auth)])
+    def delete_backup_csv() -> dict[str, bool]:
+        cfg.backup_csv_path.unlink(missing_ok=True)
+        cfg.update_settings(backup_csv_filename="")
+        app.state.last_artist_discovery = None
+        state_db.add_log("WARNING", "فایل دیتابیس بکاپ حذف شد.")
+        return {"backup_csv_exists": False}
+
+    @app.get("/api/backup/artists", dependencies=[Depends(require_auth)])
+    def list_backup_artists(
+        q: str = Query(default=""),
+        limit: int = Query(default=400, ge=1, le=3000),
+    ) -> dict[str, Any]:
+        idx = _load_backup_index()
+        if idx is None:
+            return {"backup_csv_exists": False, "total_artists": 0, "artists": []}
+        all_artists = idx.list_artists()
+        query = q.strip().lower()
+        if query:
+            filtered = [a for a in all_artists if query in a["name"].lower()]
+        else:
+            filtered = all_artists
+        return {
+            "backup_csv_exists": True,
+            "total_artists": len(all_artists),
+            "matched_artists": len(filtered),
+            "artists": filtered[:limit],
+        }
+
+    def _run_artist_discovery(body: ArtistDiscoverRequest) -> dict[str, Any]:
+        cleaned = [a.strip() for a in body.artists if a and a.strip()]
+        if not cleaned:
+            raise HTTPException(status_code=400, detail="حداقل یک نام آرتیست وارد یا انتخاب کنید.")
+
+        try:
+            disc = artist_fetcher_fn(cleaned, recent_days=body.recent_days)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except Exception as exc:
+            raise HTTPException(status_code=502, detail=f"خطا در دریافت لیست آهنگ‌ها: {exc}") from exc
+
+        backup_idx = _load_backup_index() if body.exclude_backup else None
+        sent_uris = state_db.get_sent_uris() if body.skip_sent else set()
+        sent_idx = state_db.get_sent_backup_index() if body.skip_sent else None
+
+        ready_tracks: list[TrackItem] = []
+        skipped_in_backup = 0
+        skipped_already_sent = 0
+        items_preview: list[dict[str, Any]] = []
+
+        for t in disc.tracks:
+            in_backup = backup_idx is not None and backup_idx.contains_item(t)
+            already_sent = (
+                (t.track_uri in sent_uris)
+                or (sent_idx is not None and sent_idx.contains_item(t))
+            )
+            if in_backup:
+                skipped_in_backup += 1
+                st = "in_backup"
+            elif already_sent:
+                skipped_already_sent += 1
+                st = "already_sent"
+            else:
+                ready_tracks.append(t)
+                st = "ready"
+
+            items_preview.append(
+                {
+                    "row_number": t.row_number,
+                    "track_name": t.track_name,
+                    "artist_names": t.artists_display,
+                    "album_name": t.album_name,
+                    "release_date": t.release_date,
+                    "duration_seconds": t.duration_seconds,
+                    "status": st,
+                }
+            )
+
+        backup_mtime = cfg.backup_csv_path.stat().st_mtime if cfg.backup_csv_path.exists() else 0.0
+        cache_key = (
+            tuple(sorted(a.lower() for a in cleaned)),
+            body.recent_days,
+            body.exclude_backup,
+            body.skip_sent,
+            backup_mtime,
+        )
+        app.state.last_artist_discovery = {
+            "key": cache_key,
+            "ready_tracks": ready_tracks,
+            "total_found": len(disc.tracks),
+            "skipped_total": skipped_in_backup + skipped_already_sent,
+        }
+
+        return {
+            "total_found": len(disc.tracks),
+            "skipped_in_backup": skipped_in_backup,
+            "skipped_already_sent": skipped_already_sent,
+            "ready_count": len(ready_tracks),
+            "artist_errors": disc.artist_errors,
+            "tracks": items_preview[:300],
+        }
+
+    @app.post("/api/artists/discover", dependencies=[Depends(require_auth)])
+    def discover_artists(body: ArtistDiscoverRequest) -> dict[str, Any]:
+        return _run_artist_discovery(body)
+
+    @app.post("/api/artists/start", dependencies=[Depends(require_auth)])
+    def start_artists_job(body: ArtistStartRequest) -> dict[str, Any]:
+        cleaned = [a.strip() for a in body.artists if a and a.strip()]
+        if not cleaned:
+            raise HTTPException(status_code=400, detail="حداقل یک نام آرتیست وارد یا انتخاب کنید.")
+
+        backup_mtime = cfg.backup_csv_path.stat().st_mtime if cfg.backup_csv_path.exists() else 0.0
+        cache_key = (
+            tuple(sorted(a.lower() for a in cleaned)),
+            body.recent_days,
+            body.exclude_backup,
+            body.skip_sent,
+            backup_mtime,
+        )
+        cached = app.state.last_artist_discovery
+        if cached and cached.get("key") == cache_key:
+            ready_tracks = cached["ready_tracks"]
+            total_found = cached["total_found"]
+            skipped_total = cached["skipped_total"]
+        else:
+            res = _run_artist_discovery(body)
+            cached = app.state.last_artist_discovery
+            ready_tracks = cached["ready_tracks"] if cached else []
+            total_found = res["total_found"]
+            skipped_total = res["skipped_in_backup"] + res["skipped_already_sent"]
+
+        if not ready_tracks:
+            raise HTTPException(
+                status_code=400,
+                detail="هیچ آهنگ جدیدی (خارج از دیتابیس بکاپ و ارسال‌شده‌ها) پیدا نشد.",
+            )
+
+        try:
+            return job_worker.start(
+                JobFilterOptions(
+                    limit=body.limit,
+                    skip_sent=body.skip_sent,
+                    exclude_backup=body.exclude_backup,
+                    mode="artist",
+                ),
+                custom_tracks=ready_tracks,
+                custom_matched=total_found,
+                custom_skipped=skipped_total,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except RuntimeError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
 
     @app.post("/api/upload-cookies", dependencies=[Depends(require_auth)])
     async def upload_cookies(file: UploadFile = File(...)) -> dict[str, Any]:
@@ -363,6 +592,7 @@ def create_app(
                     limit=body.limit,
                     search=body.search,
                     skip_sent=body.skip_sent,
+                    exclude_backup=body.exclude_backup,
                     mode="csv",
                 )
             )

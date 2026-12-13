@@ -9,3 +9,5 @@ data/
 *.mp3
 cookies.txt
 .pytest_cache/
+
+*.csv

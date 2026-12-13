@@ -10,6 +10,7 @@ import threading
 from datetime import datetime, timezone
 from pathlib import Path
 
+from app.backup_matcher import BackupEntry, BackupIndex
 from app.csv_parser import TrackItem
 
 
@@ -76,6 +77,16 @@ class StateDB:
                 "SELECT track_uri FROM track_status WHERE status = 'sent'"
             ).fetchall()
             return {r["track_uri"] for r in rows}
+
+    def get_sent_backup_index(self) -> BackupIndex:
+        """Build a normalized title+artist index of tracks already sent by this bot."""
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT track_name, artist_names FROM track_status WHERE status = 'sent'"
+            ).fetchall()
+        return BackupIndex(
+            [BackupEntry(track_name=r["track_name"], artist_names=r["artist_names"]) for r in rows]
+        )
 
     def mark_sent(
         self,

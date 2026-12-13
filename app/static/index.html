@@ -227,6 +227,34 @@
     th, td { padding: 8px 10px; text-align: right; border-bottom: 1px solid var(--border); }
     th { background: var(--surface-2); color: var(--muted); position: sticky; top: 0; font-weight: 600; }
     tr:hover td { background: rgba(255, 255, 255, 0.02); }
+
+    /* Artist checklist */
+    .artist-list-box {
+      background: var(--bg);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      height: 220px;
+      overflow-y: auto;
+      padding: 6px;
+      display: grid;
+      grid-template-columns: repeat(auto-fill, minmax(210px, 1fr));
+      gap: 6px;
+      align-content: start;
+    }
+    .artist-item {
+      display: flex; align-items: center; justify-content: space-between; gap: 6px;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 6px 9px;
+      cursor: pointer;
+      font-size: 12.5px;
+      user-select: none;
+    }
+    .artist-item:hover { border-color: #3d4f66; }
+    .artist-item input { width: 15px; height: 15px; accent-color: var(--accent); cursor: pointer; }
+    .pill-ready { color: #86efac; }
+    .pill-skip { color: #93a4b8; }
   </style>
 </head>
 <body>
@@ -327,6 +355,18 @@
 
         <div class="file-box">
           <div>
+            <div><strong>فایل دیتابیس بکاپ (Backup CSV)</strong></div>
+            <div id="backupCsvInfo" class="muted">آپلود نشده (اختیاری — برای حذف تکراری‌ها و لیست آرتیست‌ها)</div>
+          </div>
+          <div class="btn-row">
+            <input type="file" id="backupCsvInput" accept=".csv" class="hidden" />
+            <button id="uploadBackupCsvBtn" class="btn-info btn-sm">آپلود فایل بکاپ</button>
+            <button id="deleteBackupCsvBtn" class="btn-danger btn-sm hidden">حذف</button>
+          </div>
+        </div>
+
+        <div class="file-box">
+          <div>
             <div><strong>فایل کوکی یوتیوب (cookies.txt)</strong></div>
             <div id="cookiesInfo" class="muted">آپلود نشده (برای جلوگیری از بلاک یوتیوب روی سرور توصیه می‌شود)</div>
           </div>
@@ -421,10 +461,16 @@
       </div>
 
       <div style="display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 10px; margin: 6px 0 14px;">
-        <label class="check-row">
-          <input type="checkbox" id="skipSentChk" checked />
-          <span>رد کردن خودکار آهنگ‌هایی که قبلاً با موفقیت ارسال شده‌اند</span>
-        </label>
+        <div style="display: flex; flex-direction: column; gap: 6px;">
+          <label class="check-row">
+            <input type="checkbox" id="skipSentChk" checked />
+            <span>رد کردن خودکار آهنگ‌هایی که قبلاً با موفقیت ارسال شده‌اند</span>
+          </label>
+          <label class="check-row">
+            <input type="checkbox" id="excludeBackupChk" checked />
+            <span>رد کردن آهنگ‌هایی که در فایل دیتابیس بکاپ وجود دارند (فقط جدیدها)</span>
+          </label>
+        </div>
         <div id="previewBox" class="badge">در حال بررسی...</div>
       </div>
 
@@ -437,10 +483,100 @@
       </div>
     </div>
 
+    <!-- Artist & Recent Releases Discovery -->
+    <div class="card">
+      <div style="display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 10px; margin-bottom: 12px;">
+        <h2 style="margin: 0;">۴. دریافت آهنگ‌های آرتیست و آهنگ‌های ۱۵ روز اخیر (بدون ویدیو/ولاگ)</h2>
+        <span class="muted">جستجو از منابع رسمی موزیک (Deezer / iTunes) + تطبیق خودکار با دیتابیس بکاپ</span>
+      </div>
+
+      <div class="grid-2" style="margin-bottom: 12px;">
+        <!-- Single / Manual Artist -->
+        <div style="background: var(--surface-2); border: 1px solid var(--border); border-radius: 10px; padding: 14px;">
+          <h2 style="font-size: 14px; margin-bottom: 10px;">الف) با نام آرتیست (تمام آهنگ‌ها یا بازه اخیر)</h2>
+          <div class="form-row">
+            <label for="singleArtistInput">نام آرتیست (می‌توانید چند نام را با کاما جدا کنید)</label>
+            <input id="singleArtistInput" type="text" placeholder="مثلاً Fadaei یا Hiphopologist" />
+          </div>
+          <div class="form-grid">
+            <div class="form-row">
+              <label for="singleRecentDaysInput">فقط N روز اخیر (خالی = تمام آهنگ‌ها)</label>
+              <input id="singleRecentDaysInput" type="number" class="ltr" min="1" max="3650" placeholder="مثلاً 15 (یا خالی)" />
+            </div>
+            <div class="form-row">
+              <label for="artistLimitInput">حداکثر تعداد دانلود (اختیاری)</label>
+              <input id="artistLimitInput" type="number" class="ltr" min="1" placeholder="بدون محدودیت" />
+            </div>
+          </div>
+          <div class="btn-row">
+            <button id="discoverSingleArtistBtn" class="btn-info btn-sm">جستجو و پیش‌نمایش</button>
+            <button id="startSingleArtistBtn" class="btn-primary btn-sm">دانلود و ارسال آهنگ‌های آرتیست</button>
+          </div>
+        </div>
+
+        <!-- Backup Artist Checklist for Last 15 Days -->
+        <div style="background: var(--surface-2); border: 1px solid var(--border); border-radius: 10px; padding: 14px;">
+          <div style="display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 8px; margin-bottom: 8px;">
+            <h2 style="font-size: 14px; margin: 0;">ب) انتخاب از آرتیست‌های دیتابیس بکاپ</h2>
+            <span id="selectedArtistsBadge" class="badge">0 انتخاب‌شده</span>
+          </div>
+          <div class="form-grid" style="margin-bottom: 8px;">
+            <div>
+              <input id="artistSearchBox" type="text" placeholder="جستجوی نام آرتیست در بکاپ..." />
+            </div>
+            <div>
+              <input id="multiRecentDaysInput" type="number" class="ltr" min="1" max="3650" value="15" title="تعداد روز اخیر" placeholder="روز اخیر (15)" />
+            </div>
+          </div>
+          <div class="btn-row" style="margin-bottom: 8px;">
+            <button id="selectFilteredArtistsBtn" type="button" class="btn-sm">انتخاب فیلترشده‌ها</button>
+            <button id="clearSelectedArtistsBtn" type="button" class="btn-sm">پاک کردن انتخاب‌ها</button>
+          </div>
+          <div id="backupArtistsList" class="artist-list-box">
+            <div class="muted" style="padding: 8px;">ابتدا فایل دیتابیس بکاپ را آپلود کنید.</div>
+          </div>
+          <div class="btn-row" style="margin-top: 10px;">
+            <button id="discoverSelectedArtistsBtn" class="btn-info btn-sm">پیدا کردن آهنگ‌های ۱۵ روز اخیر</button>
+            <button id="startSelectedArtistsBtn" class="btn-primary btn-sm">دانلود و ارسال انتخابی‌ها</button>
+          </div>
+        </div>
+      </div>
+
+      <div style="display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 10px; margin-bottom: 8px;">
+        <div style="display: flex; flex-wrap: wrap; gap: 14px;">
+          <label class="check-row">
+            <input type="checkbox" id="artistExcludeBackupChk" checked />
+            <span>حذف آهنگ‌های موجود در دیتابیس بکاپ</span>
+          </label>
+          <label class="check-row">
+            <input type="checkbox" id="artistSkipSentChk" checked />
+            <span>حذف آهنگ‌های ارسال‌شده قبلی</span>
+          </label>
+        </div>
+        <div id="artistDiscoverySummary" class="badge">آماده جستجو</div>
+      </div>
+
+      <div id="artistPreviewWrap" class="table-wrap hidden" style="max-height: 250px;">
+        <table>
+          <thead>
+            <tr>
+              <th>#</th>
+              <th>نام آهنگ</th>
+              <th>آرتیست</th>
+              <th>آلبوم</th>
+              <th>تاریخ انتشار</th>
+              <th>وضعیت</th>
+            </tr>
+          </thead>
+          <tbody id="artistPreviewBody"></tbody>
+        </table>
+      </div>
+    </div>
+
     <!-- Live Logs -->
     <div class="card">
       <div style="display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 10px; margin-bottom: 10px;">
-        <h2 style="margin: 0;">۴. لاگ زنده (Live Logs)</h2>
+        <h2 style="margin: 0;">۵. لاگ زنده (Live Logs)</h2>
         <div class="btn-row">
           <label class="check-row" style="font-size: 12px;">
             <input type="checkbox" id="autoScrollChk" checked />
@@ -455,7 +591,7 @@
     <!-- Failed Tracks Table -->
     <div class="card">
       <div style="display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 10px; margin-bottom: 10px;">
-        <h2 style="margin: 0;">۵. آهنگ‌های پیدا نشده / ناموفق (<span id="failedCountHeader">0</span>)</h2>
+        <h2 style="margin: 0;">۶. آهنگ‌های پیدا نشده / ناموفق (<span id="failedCountHeader">0</span>)</h2>
         <div class="btn-row">
           <button id="downloadFailedBtn" class="btn-info btn-sm">دانلود failed_songs.csv</button>
           <button id="clearFailedBtn" class="btn-sm">پاک کردن لیست خطاها</button>
@@ -488,6 +624,8 @@
     let totalCsvTracks = 0;
     let previewTimer = null;
     let pollTimer = null;
+    let backupArtistsCache = [];
+    const selectedArtists = new Set();
 
     function escapeHtml(str) {
       return String(str ?? "")
@@ -543,6 +681,7 @@
       $("loginView").classList.add("hidden");
       $("appView").classList.remove("hidden");
       await loadConfig();
+      await loadBackupArtists();
       await refreshStatus();
       await refreshPreview();
       if (!pollTimer) {
@@ -589,6 +728,15 @@
       if (cfg.seed_csv_available) $("useSeedCsvBtn").classList.remove("hidden");
       else $("useSeedCsvBtn").classList.add("hidden");
 
+      if (cfg.backup_csv_exists) {
+        $("backupCsvInfo").textContent =
+          `${cfg.backup_csv_filename || "backup.csv"} — ${cfg.backup_total_tracks} آهنگ | ${cfg.backup_unique_artists} آرتیست`;
+        $("deleteBackupCsvBtn").classList.remove("hidden");
+      } else {
+        $("backupCsvInfo").textContent = "آپلود نشده (اختیاری — برای حذف تکراری‌ها و لیست آرتیست‌ها)";
+        $("deleteBackupCsvBtn").classList.add("hidden");
+      }
+
       if (cfg.cookies_exists) {
         $("cookiesInfo").textContent = "فایل cookies.txt روی سرور موجود است.";
         $("deleteCookiesBtn").classList.remove("hidden");
@@ -604,7 +752,8 @@
       const lim = $("limitInput").value ? parseInt($("limitInput").value, 10) : null;
       const search = $("searchInput").value.trim();
       const skip_sent = $("skipSentChk").checked;
-      return { start_row: sr, end_row: er, limit: lim, search, skip_sent };
+      const exclude_backup = $("excludeBackupChk").checked;
+      return { start_row: sr, end_row: er, limit: lim, search, skip_sent, exclude_backup };
     }
 
     async function refreshPreview() {
@@ -616,14 +765,16 @@
         if (f.limit) params.set("limit", f.limit);
         if (f.search) params.set("search", f.search);
         params.set("skip_sent", String(f.skip_sent));
+        params.set("exclude_backup", String(f.exclude_backup));
 
         const p = await api(`/api/csv/preview?${params.toString()}`);
         if (!p.csv_exists) {
           $("previewBox").textContent = "ابتدا فایل CSV را آپلود کنید";
           return;
         }
+        const backupPart = p.skipped_in_backup > 0 ? ` | موجود در بکاپ: ${p.skipped_in_backup}` : "";
         $("previewBox").textContent =
-          `در بازه: ${p.matched_range_search} | ردشده قبلی: ${p.skipped_already_sent} | آماده ارسال: ${p.ready_to_send}`;
+          `در بازه: ${p.matched_range_search}${backupPart} | ردشده قبلی: ${p.skipped_already_sent} | آماده ارسال: ${p.ready_to_send}`;
       } catch (e) {
         $("previewBox").textContent = e.message;
       }
@@ -653,6 +804,8 @@
 
         $("startBtn").disabled = j.state !== "idle";
         $("retryFailedBtn").disabled = j.state !== "idle";
+        $("startSingleArtistBtn").disabled = j.state !== "idle";
+        $("startSelectedArtistsBtn").disabled = j.state !== "idle";
         $("pauseBtn").disabled = j.state !== "running";
         $("resumeBtn").disabled = j.state !== "paused";
         $("stopBtn").disabled = j.state === "idle" || j.state === "stopping";
@@ -861,9 +1014,214 @@
       schedulePreview();
     });
 
-    ["startRowInput", "endRowInput", "limitInput", "searchInput", "skipSentChk"].forEach((id) => {
+    ["startRowInput", "endRowInput", "limitInput", "searchInput", "skipSentChk", "excludeBackupChk"].forEach((id) => {
       $(id).addEventListener("input", schedulePreview);
       $(id).addEventListener("change", schedulePreview);
+    });
+
+    // Backup CSV Upload & Artist Checklist
+    function updateSelectedArtistsBadge() {
+      $("selectedArtistsBadge").textContent = `${selectedArtists.size} انتخاب‌شده`;
+    }
+
+    function getFilteredBackupArtists() {
+      const q = $("artistSearchBox").value.trim().toLowerCase();
+      if (!q) return backupArtistsCache;
+      return backupArtistsCache.filter((a) => a.name.toLowerCase().includes(q));
+    }
+
+    function renderBackupArtists() {
+      const box = $("backupArtistsList");
+      if (!backupArtistsCache.length) {
+        box.innerHTML = '<div class="muted" style="padding: 8px;">ابتدا فایل دیتابیس بکاپ را آپلود کنید.</div>';
+        updateSelectedArtistsBadge();
+        return;
+      }
+      const list = getFilteredBackupArtists();
+      if (!list.length) {
+        box.innerHTML = '<div class="muted" style="padding: 8px;">آرتیستی با این نام پیدا نشد.</div>';
+        return;
+      }
+      const shown = list.slice(0, 250);
+      box.innerHTML = shown
+        .map((a) => {
+          const checked = selectedArtists.has(a.name) ? "checked" : "";
+          return `<label class="artist-item">
+            <span style="display:flex;align-items:center;gap:6px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">
+              <input type="checkbox" class="artist-chk" data-artist="${escapeHtml(a.name)}" ${checked} />
+              <span>${escapeHtml(a.name)}</span>
+            </span>
+            <span class="muted mono">${escapeHtml(a.track_count)}</span>
+          </label>`;
+        })
+        .join("");
+
+      box.querySelectorAll(".artist-chk").forEach((chk) => {
+        chk.addEventListener("change", (ev) => {
+          const name = ev.target.getAttribute("data-artist");
+          if (ev.target.checked) selectedArtists.add(name);
+          else selectedArtists.delete(name);
+          updateSelectedArtistsBadge();
+        });
+      });
+      updateSelectedArtistsBadge();
+    }
+
+    async function loadBackupArtists() {
+      try {
+        const res = await api("/api/backup/artists?limit=2500");
+        if (!res.backup_csv_exists) {
+          backupArtistsCache = [];
+          selectedArtists.clear();
+        } else {
+          backupArtistsCache = res.artists || [];
+        }
+        renderBackupArtists();
+      } catch {
+        backupArtistsCache = [];
+        renderBackupArtists();
+      }
+    }
+
+    $("artistSearchBox").addEventListener("input", renderBackupArtists);
+
+    $("selectFilteredArtistsBtn").addEventListener("click", () => {
+      const list = getFilteredBackupArtists();
+      list.forEach((a) => selectedArtists.add(a.name));
+      renderBackupArtists();
+    });
+
+    $("clearSelectedArtistsBtn").addEventListener("click", () => {
+      selectedArtists.clear();
+      renderBackupArtists();
+    });
+
+    $("uploadBackupCsvBtn").addEventListener("click", () => $("backupCsvInput").click());
+    $("backupCsvInput").addEventListener("change", async (e) => {
+      const file = e.target.files[0];
+      if (!file) return;
+      const fd = new FormData();
+      fd.append("file", file);
+      try {
+        const res = await api("/api/upload-backup-csv", { method: "POST", body: fd });
+        showToast(`بکاپ ${res.backup_csv_filename} آپلود شد (${res.total_tracks} آهنگ، ${res.unique_artists} آرتیست).`);
+        selectedArtists.clear();
+        await loadConfig();
+        await loadBackupArtists();
+        await refreshPreview();
+      } catch (err) {
+        showToast(err.message, "err");
+      } finally {
+        e.target.value = "";
+      }
+    });
+
+    $("deleteBackupCsvBtn").addEventListener("click", async () => {
+      try {
+        await api("/api/backup-csv", { method: "DELETE" });
+        selectedArtists.clear();
+        showToast("فایل بکاپ حذف شد.", "warn");
+        await loadConfig();
+        await loadBackupArtists();
+        await refreshPreview();
+      } catch (err) {
+        showToast(err.message, "err");
+      }
+    });
+
+    function renderArtistDiscovery(res) {
+      const errNote = res.artist_errors && res.artist_errors.length ? ` | خطاها: ${res.artist_errors.length}` : "";
+      $("artistDiscoverySummary").textContent =
+        `پیداشده: ${res.total_found} | در بکاپ: ${res.skipped_in_backup} | ارسال‌شده قبلی: ${res.skipped_already_sent} | آماده دانلود: ${res.ready_count}${errNote}`;
+
+      const wrap = $("artistPreviewWrap");
+      const tbody = $("artistPreviewBody");
+      const tracks = res.tracks || [];
+      if (!tracks.length) {
+        wrap.classList.add("hidden");
+        tbody.innerHTML = "";
+        return;
+      }
+      wrap.classList.remove("hidden");
+      const statusText = {
+        ready: '<span class="pill-ready">✅ آماده دانلود</span>',
+        in_backup: '<span class="pill-skip">موجود در بکاپ</span>',
+        already_sent: '<span class="pill-skip">ارسال‌شده قبلی</span>',
+      };
+      tbody.innerHTML = tracks
+        .map(
+          (t) => `<tr>
+            <td class="mono">${escapeHtml(t.row_number)}</td>
+            <td>${escapeHtml(t.track_name)}</td>
+            <td>${escapeHtml(t.artist_names)}</td>
+            <td>${escapeHtml(t.album_name || "-")}</td>
+            <td class="mono ltr">${escapeHtml(t.release_date || "-")}</td>
+            <td>${statusText[t.status] || escapeHtml(t.status)}</td>
+          </tr>`
+        )
+        .join("");
+    }
+
+    function getSingleArtistsList() {
+      return $("singleArtistInput")
+        .value.split(/[,،;\n]+/)
+        .map((s) => s.trim())
+        .filter(Boolean);
+    }
+
+    async function runArtistAction(artists, recentDays, startImmediately, limit = null) {
+      if (!artists.length) {
+        showToast("حداقل یک نام آرتیست وارد یا انتخاب کنید.", "err");
+        return;
+      }
+      const exclude_backup = $("artistExcludeBackupChk").checked;
+      const skip_sent = $("artistSkipSentChk").checked;
+      $("artistDiscoverySummary").textContent = "در حال جستجوی دیسکوگرافی آرتیست‌ها...";
+      try {
+        const disc = await api("/api/artists/discover", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ artists, recent_days: recentDays, exclude_backup, skip_sent }),
+        });
+        renderArtistDiscovery(disc);
+        if (startImmediately) {
+          if (disc.ready_count === 0) {
+            showToast("آهنگ جدیدی (خارج از دیتابیس بکاپ و ارسال‌شده‌ها) پیدا نشد.", "warn");
+            return;
+          }
+          await api("/api/artists/start", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ artists, recent_days: recentDays, exclude_backup, skip_sent, limit }),
+          });
+          showToast(`دانلود و ارسال ${disc.ready_count} آهنگ جدید شروع شد.`);
+          await refreshStatus();
+        }
+      } catch (err) {
+        $("artistDiscoverySummary").textContent = "خطا";
+        showToast(err.message, "err");
+      }
+    }
+
+    $("discoverSingleArtistBtn").addEventListener("click", () => {
+      const days = $("singleRecentDaysInput").value ? parseInt($("singleRecentDaysInput").value, 10) : null;
+      runArtistAction(getSingleArtistsList(), days, false);
+    });
+
+    $("startSingleArtistBtn").addEventListener("click", () => {
+      const days = $("singleRecentDaysInput").value ? parseInt($("singleRecentDaysInput").value, 10) : null;
+      const lim = $("artistLimitInput").value ? parseInt($("artistLimitInput").value, 10) : null;
+      runArtistAction(getSingleArtistsList(), days, true, lim);
+    });
+
+    $("discoverSelectedArtistsBtn").addEventListener("click", () => {
+      const days = $("multiRecentDaysInput").value ? parseInt($("multiRecentDaysInput").value, 10) : 15;
+      runArtistAction(Array.from(selectedArtists), days, false);
+    });
+
+    $("startSelectedArtistsBtn").addEventListener("click", () => {
+      const days = $("multiRecentDaysInput").value ? parseInt($("multiRecentDaysInput").value, 10) : 15;
+      runArtistAction(Array.from(selectedArtists), days, true);
     });
 
     $("startBtn").addEventListener("click", async () => {
