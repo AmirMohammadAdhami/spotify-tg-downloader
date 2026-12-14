@@ -75,6 +75,15 @@ class JobWorker:
         self._started_at: float | None = None
         self._paused_seconds = 0.0
         self._pause_started_at: float | None = None
+        self._settings_epoch = 0
+
+    def notify_settings_changed(self) -> None:
+        """Signal active/paused worker to discard stale pre-fetched downloads and reload settings."""
+        with self._lock:
+            self._settings_epoch += 1
+            active = self._state in ("running", "paused")
+        if active:
+            self._log("INFO", "تغییرات جدید تنظیمات/کوکی ثبت شد و روی آهنگ‌های بعدی اعمال می‌شود.")
 
     def _log(self, level: str, message: str) -> None:
         self.db.add_log(level, message)
@@ -236,9 +245,11 @@ class JobWorker:
         return audio
 
     def _run_loop(self, tracks: list[TrackItem]) -> None:
+        with self._lock:
+            active_epoch = self._settings_epoch
         num_workers = max(1, min(6, self.config.get_settings().download_workers))
         track_iter = iter(enumerate(tracks, start=1))
-        in_flight: deque[tuple[int, TrackItem, Future[DownloadedAudio]]] = deque()
+        in_flight: deque[tuple[int, TrackItem, Future[DownloadedAudio], int]] = deque()
         last_send_finished_at: float | None = None
         consecutive_bot_blocks = 0
 
@@ -255,7 +266,42 @@ class JobWorker:
                     except StopIteration:
                         break
                     fut = pool.submit(self._download_worker_task, next_item)
-                    in_flight.append((next_idx, next_item, fut))
+                    in_flight.append((next_idx, next_item, fut, active_epoch))
+
+            def refresh_if_settings_changed() -> None:
+                nonlocal active_epoch, num_workers, pool
+                with self._lock:
+                    current_epoch = self._settings_epoch
+                if current_epoch == active_epoch:
+                    return
+
+                active_epoch = current_epoch
+                new_workers = max(1, min(6, self.config.get_settings().download_workers))
+
+                # Cancel/drain stale pre-fetched items and re-queue them with updated config/cookies
+                stale_items: list[tuple[int, TrackItem]] = []
+                while in_flight:
+                    s_idx, s_item, s_fut, _ = in_flight.popleft()
+                    s_fut.cancel()
+                    if not s_fut.cancelled():
+                        try:
+                            stale_audio = s_fut.result(timeout=15.0)
+                            if stale_audio is not None:
+                                stale_audio.cleanup()
+                        except Exception:
+                            pass
+                    stale_items.append((s_idx, s_item))
+
+                if new_workers != num_workers:
+                    pool.shutdown(wait=True, cancel_futures=True)
+                    num_workers = new_workers
+                    pool = ThreadPoolExecutor(max_workers=num_workers, thread_name_prefix="dl-worker")
+
+                for s_idx, s_item in stale_items:
+                    if self._stop_event.is_set():
+                        break
+                    fut = pool.submit(self._download_worker_task, s_item)
+                    in_flight.append((s_idx, s_item, fut, active_epoch))
 
             submit_until_full()
 
@@ -265,10 +311,11 @@ class JobWorker:
                 if self._stop_event.is_set():
                     break
 
+                refresh_if_settings_changed()
                 # Refill pool if resumed after a pause before popping next item
                 submit_until_full()
 
-                idx, item, fut = in_flight.popleft()
+                idx, item, fut, item_epoch = in_flight.popleft()
                 # Immediately queue the next track while this track downloads/uploads
                 submit_until_full()
 
@@ -282,17 +329,45 @@ class JobWorker:
                 audio: DownloadedAudio | None = None
                 try:
                     # Poll future briefly so Stop cancels immediately
-                    while not self._stop_event.is_set():
-                        try:
-                            audio = fut.result(timeout=0.25)
+                    try:
+                        while not self._stop_event.is_set():
+                            try:
+                                audio = fut.result(timeout=0.25)
+                                break
+                            except FuturesTimeoutError:
+                                continue
+                    except DownloadError:
+                        # If cookies/settings were updated while this pre-fetched future failed, retry once with new settings
+                        with self._lock:
+                            latest_epoch = self._settings_epoch
+                        if latest_epoch == item_epoch or self._stop_event.is_set():
+                            raise
+                        if not self._wait_if_paused():
                             break
-                        except FuturesTimeoutError:
-                            continue
+                        refresh_if_settings_changed()
+                        if self._stop_event.is_set():
+                            break
+                        with self._lock:
+                            self._current_step = f"تلاش مجدد با تنظیمات/کوکی جدید ({idx}/{len(tracks)})"
+                        audio = self._download_worker_task(item)
 
                     if self._stop_event.is_set() or audio is None:
                         break
                     if not self._wait_if_paused():
                         break
+
+                    # If settings or cookies changed while this track was downloading, re-download with fresh settings
+                    with self._lock:
+                        latest_epoch = self._settings_epoch
+                    if latest_epoch != item_epoch:
+                        audio.cleanup()
+                        audio = None
+                        refresh_if_settings_changed()
+                        if self._stop_event.is_set():
+                            break
+                        with self._lock:
+                            self._current_step = f"دانلود مجدد با تنظیمات/کوکی جدید ({idx}/{len(tracks)})"
+                        audio = self._download_worker_task(item)
 
                     settings = self.config.get_settings()
 
@@ -395,10 +470,10 @@ class JobWorker:
                 )
         finally:
             # Cancel unstarted futures, wait for running downloads, and clean up any remaining temp dirs
-            for _, _, f in in_flight:
+            for _, _, f, _ in in_flight:
                 f.cancel()
             pool.shutdown(wait=True, cancel_futures=True)
-            for _, _, f in in_flight:
+            for _, _, f, _ in in_flight:
                 if f.done() and not f.cancelled():
                     try:
                         leftover = f.result()

@@ -224,6 +224,7 @@ def create_app(
             cookies_enabled=body.cookies_enabled,
         )
         state_db.add_log("INFO", "تنظیمات ذخیره شد.")
+        job_worker.notify_settings_changed()
         backup_idx = _load_backup_index()
         data = updated.to_public_dict(
             cookies_exists=cfg.cookies_path.exists(),
@@ -559,15 +560,19 @@ def create_app(
                 status_code=400,
                 detail="فرمت فایل کوکی معتبر نیست. لطفاً خروجی فرمت Netscape (cookies.txt) آپلود کنید.",
             )
-        cfg.cookies_path.write_text(text + "\n", encoding="utf-8")
+        tmp_cookies = cfg.data_dir / "cookies.txt.tmp"
+        tmp_cookies.write_text(text + "\n", encoding="utf-8")
+        tmp_cookies.replace(cfg.cookies_path)
         cfg.update_settings(cookies_enabled=True)
         state_db.add_log("INFO", f"فایل cookies.txt آپلود و فعال شد ({len(lines)} ردیف کوکی).")
+        job_worker.notify_settings_changed()
         return {"cookies_exists": True, "cookies_enabled": True, "cookie_lines": len(lines)}
 
     @app.delete("/api/cookies", dependencies=[Depends(require_auth)])
     def delete_cookies() -> dict[str, Any]:
         cfg.cookies_path.unlink(missing_ok=True)
         state_db.add_log("WARNING", "فایل cookies.txt حذف شد.")
+        job_worker.notify_settings_changed()
         return {"cookies_exists": False}
 
     @app.get("/api/status", dependencies=[Depends(require_auth)])

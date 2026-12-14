@@ -892,3 +892,90 @@ def test_csv_parsers_handle_cr_and_crlf_newlines():
     idx = parse_backup_csv_bytes(cr_backup)
     assert idx.total_tracks == 1
     assert idx.contains("Song CR", "Artist CR") is True
+
+
+def test_pause_update_cookies_and_config_applies_on_resume(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.setenv("ADMIN_PASSWORD", "secret")
+    cfg = ConfigManager(data_dir=tmp_path / "data", temp_dir=tmp_path / "tmp")
+    cfg.update_settings(
+        telegram_bot_token="123:ABC",
+        main_channel_id="@main",
+        audio_bitrate="128",
+        download_workers=2,
+        delay_seconds=0.5,
+    )
+    cfg.cookies_path.write_text("# Netscape HTTP Cookie File\n.youtube.com\tTRUE\t/\tTRUE\t0\tSID\tOLD_COOKIE\n", encoding="utf-8")
+
+    csv_bytes = (
+        "Track URI,Track Name,Artist Name(s),Album Name,Release Date,Duration (ms),ISRC\n"
+        + "\n".join(
+            f"spotify:track:{i},Track {i},Artist {i},Alb,2024-01-01,180000,IS{i}"
+            for i in range(1, 5)
+        )
+    ).encode("utf-8")
+    cfg.csv_path.write_bytes(csv_bytes)
+    db = StateDB(cfg.db_path)
+
+    track1_started = threading.Event()
+    allow_track1_finish = threading.Event()
+    observed_per_track: list[tuple[int, str, str]] = []
+
+    def mock_dl(item: TrackItem, *, temp_root: Path, bitrate: str, cookies_path):
+        cookie_txt = cookies_path.read_text(encoding="utf-8") if cookies_path else ""
+        if item.row_number == 1:
+            track1_started.set()
+            allow_track1_finish.wait(timeout=5.0)
+        if "OLD_COOKIE" in cookie_txt and item.row_number >= 2:
+            raise DownloadError("Sign in to confirm you're not a bot (old cookie)")
+
+        wd = temp_root / f"res_{item.row_number}_{bitrate}"
+        wd.mkdir(parents=True, exist_ok=True)
+        mp3 = wd / "a.mp3"
+        mp3.write_bytes(b"MP3" * 20)
+        return DownloadedAudio(
+            work_dir=wd,
+            mp3_path=mp3,
+            thumbnail_path=None,
+            file_size_bytes=60,
+            duration_seconds=180,
+            source_url="https://youtube.com/watch?v=1",
+            matched_title=item.track_name,
+        )
+
+    def mock_send(*, bot_token, main_channel_id, large_channel_id, size_threshold_mb, item, audio, stop_event):
+        br = cfg.get_settings().audio_bitrate
+        ck = cfg.cookies_path.read_text(encoding="utf-8")
+        observed_per_track.append((item.row_number, br, "NEW_COOKIE" if "NEW_COOKIE" in ck else "OLD"))
+        from app.telegram_sender import SendResult
+        return SendResult(target_channel="main", chat_id=main_channel_id, message_id=item.row_number, file_size_bytes=60)
+
+    worker = JobWorker(cfg, db, downloader_fn=mock_dl, sender_fn=mock_send)
+    app = create_app(config_manager=cfg, db=db, worker=worker)
+    client = TestClient(app)
+    assert client.post("/api/login", json={"password": "secret"}).status_code == 200
+
+    assert client.post("/api/job/start", json={"start_row": 1, "end_row": 4}).status_code == 200
+    assert track1_started.wait(timeout=3.0)
+
+    # Pause while track 1 is running (track 2 may already be pre-fetched with OLD_COOKIE!)
+    assert client.post("/api/job/pause").status_code == 200
+    allow_track1_finish.set()
+    time.sleep(0.3)
+
+    # Upload fresh cookies and update bitrate + workers while paused
+    assert client.post(
+        "/api/upload-cookies",
+        files={"file": ("cookies.txt", b"# Netscape HTTP Cookie File\n.youtube.com\tTRUE\t/\tTRUE\t0\tSID\tNEW_COOKIE\n", "text/plain")},
+    ).status_code == 200
+    assert client.post("/api/config", json={"audio_bitrate": "320", "download_workers": 3}).status_code == 200
+
+    assert client.post("/api/job/resume").status_code == 200
+    worker.wait_until_idle(timeout=10.0)
+
+    # Track 2 (even though it failed/prefetched with OLD_COOKIE before pause) and Tracks 3-4 all succeed with NEW_COOKIE and 320kbps!
+    assert [r[0] for r in observed_per_track] == [1, 2, 3, 4]
+    assert all(r[1] == "320" and r[2] == "NEW_COOKIE" for r in observed_per_track[1:])
+    assert db.get_summary_counts()["failed_total"] == 0
+    db.close()
