@@ -22,6 +22,14 @@ class TelegramSendError(Exception):
     """Track-level upload error after retries."""
 
 
+class TelegramFloodWaitError(TelegramSendError):
+    """Raised on 429 when caller handles multi-bot failover."""
+
+    def __init__(self, retry_after: float, message: str) -> None:
+        super().__init__(message)
+        self.retry_after = retry_after
+
+
 @dataclass
 class SendResult:
     """Result of uploading one audio file to Telegram."""
@@ -76,6 +84,7 @@ def send_audio_to_telegram(
     item: TrackItem,
     audio: DownloadedAudio,
     stop_event: threading.Event | None = None,
+    raise_on_floodwait: bool = False,
 ) -> SendResult:
     """Route audio by size (<= threshold -> main, > threshold -> large) and upload without caption."""
     token = bot_token.strip()
@@ -158,6 +167,8 @@ def send_audio_to_telegram(
         if error_code == 429:
             retry_after = int((payload.get("parameters") or {}).get("retry_after") or 10)
             wait_sec = retry_after + 1.5
+            if raise_on_floodwait:
+                raise TelegramFloodWaitError(wait_sec, f"Telegram FloodWait ({description})")
             if attempt >= max_attempts:
                 raise TelegramSendError(f"Telegram FloodWait exceeded ({description})")
             if not _sleep_interruptible(wait_sec, stop_event):
@@ -177,13 +188,12 @@ def send_audio_to_telegram(
     raise TelegramSendError("Failed to upload audio to Telegram after retries.")
 
 
-def test_telegram_setup(
+def _test_single_bot(
     *,
     bot_token: str,
     main_channel_id: str,
     large_channel_id: str,
 ) -> dict[str, Any]:
-    """Validate bot token and check access/admin rights on configured channels."""
     token = bot_token.strip()
     if not token:
         raise TelegramConfigError("Bot Token is empty.")
@@ -200,7 +210,7 @@ def test_telegram_setup(
         bot_id = bot_info["id"]
         bot_username = bot_info.get("username", "")
 
-        def check_channel(label: str, chat_id: str) -> dict[str, Any]:
+        def check_channel(chat_id: str) -> dict[str, Any]:
             cid = chat_id.strip()
             if not cid:
                 return {"configured": False, "ok": False, "message": "تنظیم نشده"}
@@ -243,11 +253,42 @@ def test_telegram_setup(
                 "message": f"متصل شد: {chat_title}",
             }
 
-        main_res = check_channel("main", main_channel_id)
-        large_res = check_channel("large", large_channel_id)
+        main_res = check_channel(main_channel_id)
+        large_res = check_channel(large_channel_id)
 
     return {
         "bot_username": f"@{bot_username}" if bot_username else str(bot_id),
         "main_channel": main_res,
         "large_channel": large_res,
+    }
+
+
+def test_telegram_setup(
+    *,
+    bot_token: str = "",
+    bot_tokens: list[str] | None = None,
+    main_channel_id: str,
+    large_channel_id: str,
+) -> dict[str, Any]:
+    """Validate one or more bot tokens and check access/admin rights on configured channels."""
+    tokens = [t.strip() for t in (bot_tokens or []) if t and t.strip()]
+    if not tokens and bot_token.strip():
+        tokens = [bot_token.strip()]
+    if not tokens:
+        raise TelegramConfigError("Bot Token is empty.")
+
+    bots_results = [
+        _test_single_bot(
+            bot_token=tok,
+            main_channel_id=main_channel_id,
+            large_channel_id=large_channel_id,
+        )
+        for tok in tokens
+    ]
+    primary = bots_results[0]
+    return {
+        "bot_username": primary["bot_username"],
+        "main_channel": primary["main_channel"],
+        "large_channel": primary["large_channel"],
+        "bots": bots_results,
     }

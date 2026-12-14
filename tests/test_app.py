@@ -1153,3 +1153,84 @@ def test_fast_tracks_not_blocked_by_slow_head_track(
     assert set(sent_order) == {1, 2, 3}
     assert sent_order[-1] == 1
     db.close()
+
+
+def test_two_bot_round_robin_and_floodwait_failover(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    from app.telegram_sender import SendResult, TelegramFloodWaitError
+
+    monkeypatch.setenv("ADMIN_PASSWORD", "secret")
+    cfg = ConfigManager(data_dir=tmp_path / "data", temp_dir=tmp_path / "tmp")
+    cfg.update_settings(
+        main_channel_id="@main",
+        download_workers=1,
+        delay_seconds=0.5,
+    )
+    csv_bytes = (
+        "Track URI,Track Name,Artist Name(s),Album Name,Release Date,Duration (ms),ISRC\n"
+        + "\n".join(
+            f"spotify:track:{i},Track {i},Artist {i},Alb,2024-01-01,180000,IS{i}"
+            for i in range(1, 5)
+        )
+    ).encode("utf-8")
+    cfg.csv_path.write_bytes(csv_bytes)
+    db = StateDB(cfg.db_path)
+
+    used_tokens: list[str] = []
+    flood_once = True
+
+    def mock_dl(item: TrackItem, *, temp_root: Path, bitrate: str, cookies_path):
+        wd = temp_root / f"tb_{item.row_number}"
+        wd.mkdir(parents=True, exist_ok=True)
+        mp3 = wd / "a.mp3"
+        mp3.write_bytes(b"MP3" * 20)
+        return DownloadedAudio(
+            work_dir=wd,
+            mp3_path=mp3,
+            thumbnail_path=None,
+            file_size_bytes=60,
+            duration_seconds=180,
+            source_url="https://youtube.com/watch?v=1",
+            matched_title=item.track_name,
+        )
+
+    def mock_send(*, bot_token, main_channel_id, large_channel_id, size_threshold_mb, item, audio, stop_event):
+        nonlocal flood_once
+        if bot_token == "111:BOT1" and item.row_number == 3 and flood_once:
+            flood_once = False
+            raise TelegramFloodWaitError(30.0, "Too Many Requests: retry after 28")
+        used_tokens.append(bot_token)
+        return SendResult(target_channel="main", chat_id=main_channel_id, message_id=item.row_number, file_size_bytes=60)
+
+    worker = JobWorker(cfg, db, downloader_fn=mock_dl, sender_fn=mock_send)
+    app = create_app(config_manager=cfg, db=db, worker=worker)
+    client = TestClient(app)
+    assert client.post("/api/login", json={"password": "secret"}).status_code == 200
+
+    # Configure 2 bots via API
+    r = client.post(
+        "/api/config",
+        json={"telegram_bot_token": "111:BOT1", "telegram_bot_token_2": "222:BOT2"},
+    )
+    assert r.status_code == 200
+    assert r.json()["has_bot_token"] is True
+    assert r.json()["has_bot_token_2"] is True
+    assert r.json()["bot_count"] == 2
+
+    assert client.post("/api/job/start", json={"start_row": 1, "end_row": 4}).status_code == 200
+    worker.wait_until_idle(timeout=10.0)
+
+    # Track 1 -> BOT1, Track 2 -> BOT2, Track 3 -> BOT1 hit FloodWait -> failed over to BOT2, Track 4 -> BOT1 (next RR after BOT2; BOT1 cooldown? Wait: BOT1 had 30s cooldown so Track 4 also uses BOT2!)
+    assert len(used_tokens) == 4
+    assert used_tokens[0] == "111:BOT1"
+    assert used_tokens[1] == "222:BOT2"
+    assert used_tokens[2] == "222:BOT2"  # Failover from BOT1 FloodWait
+    assert db.get_summary_counts()["sent_total"] == 4
+
+    # Clear bot 2
+    r2 = client.post("/api/config", json={"clear_bot_token_2": True})
+    assert r2.status_code == 200
+    assert r2.json()["has_bot_token_2"] is False
+    assert r2.json()["bot_count"] == 1
+    db.close()

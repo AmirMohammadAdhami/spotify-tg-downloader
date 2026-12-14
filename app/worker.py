@@ -15,6 +15,7 @@ from app.db import StateDB
 from app.downloader import DownloadedAudio, DownloadError, download_and_prepare_track
 from app.telegram_sender import (
     TelegramConfigError,
+    TelegramFloodWaitError,
     TelegramSendError,
     _sleep_interruptible,
     send_audio_to_telegram,
@@ -100,8 +101,8 @@ class JobWorker:
                 raise RuntimeError("A job is already running or paused.")
 
             settings = self.config.get_settings()
-            if not settings.telegram_bot_token.strip():
-                raise ValueError("ابتدا Telegram Bot Token را در تنظیمات ذخیره کنید.")
+            if not settings.get_bot_tokens():
+                raise ValueError("ابتدا حداقل یک Telegram Bot Token را در تنظیمات ذخیره کنید.")
             if not settings.main_channel_id.strip():
                 raise ValueError("ابتدا آیدی چنل اصلی (Main Channel ID) را در تنظیمات ذخیره کنید.")
 
@@ -252,6 +253,8 @@ class JobWorker:
         pending: dict[Future[DownloadedAudio], tuple[int, TrackItem, int]] = {}
         last_send_finished_at: float | None = None
         consecutive_bot_blocks = 0
+        bot_rr_idx = 0
+        bot_cooldowns: dict[str, float] = {}
 
         pool = ThreadPoolExecutor(max_workers=num_workers, thread_name_prefix="dl-worker")
         try:
@@ -404,15 +407,74 @@ class JobWorker:
                     with self._lock:
                         self._current_step = f"در حال ارسال به {target_name} ({size_mb:.1f} MB)"
 
-                    res = self._sender_fn(
-                        bot_token=settings.telegram_bot_token,
-                        main_channel_id=settings.main_channel_id,
-                        large_channel_id=settings.large_channel_id,
-                        size_threshold_mb=settings.size_threshold_mb,
-                        item=item,
-                        audio=audio,
-                        stop_event=self._stop_event,
-                    )
+                    tokens = settings.get_bot_tokens()
+                    if not tokens:
+                        raise TelegramConfigError("هیچ Telegram Bot Token تنظیم نشده است.")
+
+                    res = None
+                    used_bot_label = ""
+                    if len(tokens) == 1:
+                        res = self._sender_fn(
+                            bot_token=tokens[0],
+                            main_channel_id=settings.main_channel_id,
+                            large_channel_id=settings.large_channel_id,
+                            size_threshold_mb=settings.size_threshold_mb,
+                            item=item,
+                            audio=audio,
+                            stop_event=self._stop_event,
+                        )
+                    else:
+                        last_fw_err: TelegramFloodWaitError | None = None
+                        for attempt_round in range(2):
+                            now = time.monotonic()
+                            ordered_indices = [
+                                (bot_rr_idx + off) % len(tokens) for off in range(len(tokens))
+                            ]
+                            ready_indices = [
+                                i for i in ordered_indices if bot_cooldowns.get(tokens[i], 0.0) <= now
+                            ]
+                            if not ready_indices:
+                                earliest_idx = min(
+                                    ordered_indices, key=lambda i: bot_cooldowns.get(tokens[i], 0.0)
+                                )
+                                wait_s = max(0.0, bot_cooldowns.get(tokens[earliest_idx], 0.0) - now)
+                                if wait_s > 0:
+                                    with self._lock:
+                                        self._current_step = f"هر دو ربات در انتظار FloodWait ({wait_s:.0f}s)..."
+                                    if not _sleep_interruptible(wait_s, self._stop_event):
+                                        raise TelegramSendError("Stopped by user.")
+                                ready_indices = [earliest_idx]
+
+                            for chosen_i in ready_indices:
+                                tok = tokens[chosen_i]
+                                kwargs = {
+                                    "bot_token": tok,
+                                    "main_channel_id": settings.main_channel_id,
+                                    "large_channel_id": settings.large_channel_id,
+                                    "size_threshold_mb": settings.size_threshold_mb,
+                                    "item": item,
+                                    "audio": audio,
+                                    "stop_event": self._stop_event,
+                                }
+                                if self._sender_fn is send_audio_to_telegram:
+                                    kwargs["raise_on_floodwait"] = True
+                                try:
+                                    res = self._sender_fn(**kwargs)
+                                    bot_rr_idx = (chosen_i + 1) % len(tokens)
+                                    used_bot_label = f" | ربات {chosen_i + 1}"
+                                    break
+                                except TelegramFloodWaitError as fw:
+                                    last_fw_err = fw
+                                    bot_cooldowns[tok] = time.monotonic() + fw.retry_after
+                                    self._log(
+                                        "WARNING",
+                                        f"ربات {chosen_i + 1} محدودیت موقت ({fw.retry_after:.0f}s) گرفت؛ استفاده از ربات دیگر...",
+                                    )
+                            if res is not None:
+                                break
+                        if res is None:
+                            raise last_fw_err or TelegramSendError("All bots hit FloodWait.")
+
                     last_send_finished_at = time.monotonic()
 
                     self.db.mark_sent(
@@ -429,7 +491,7 @@ class JobWorker:
 
                     self._log(
                         "SUCCESS",
-                        f"ارسال شد ({res.target_channel}, {size_mb:.1f} MB): {label}",
+                        f"ارسال شد ({res.target_channel}, {size_mb:.1f} MB{used_bot_label}): {label}",
                     )
                     consecutive_bot_blocks = 0
                 except TelegramConfigError as exc:

@@ -37,6 +37,8 @@ class LoginRequest(BaseModel):
 class ConfigUpdateRequest(BaseModel):
     telegram_bot_token: str | None = None
     clear_bot_token: bool = False
+    telegram_bot_token_2: str | None = None
+    clear_bot_token_2: bool = False
     main_channel_id: str | None = None
     large_channel_id: str | None = None
     audio_bitrate: str | None = None
@@ -48,6 +50,7 @@ class ConfigUpdateRequest(BaseModel):
 
 class TelegramTestRequest(BaseModel):
     telegram_bot_token: str | None = None
+    telegram_bot_token_2: str | None = None
     main_channel_id: str | None = None
     large_channel_id: str | None = None
 
@@ -215,6 +218,8 @@ def create_app(
         updated = cfg.update_settings(
             telegram_bot_token=body.telegram_bot_token,
             clear_bot_token=body.clear_bot_token,
+            telegram_bot_token_2=body.telegram_bot_token_2,
+            clear_bot_token_2=body.clear_bot_token_2,
             main_channel_id=body.main_channel_id,
             large_channel_id=body.large_channel_id,
             audio_bitrate=body.audio_bitrate,
@@ -239,7 +244,9 @@ def create_app(
     @app.post("/api/test-telegram", dependencies=[Depends(require_auth)])
     def test_telegram(body: TelegramTestRequest) -> dict[str, Any]:
         settings = cfg.get_settings()
-        token = (body.telegram_bot_token or "").strip() or settings.telegram_bot_token
+        token1 = (body.telegram_bot_token or "").strip() or settings.telegram_bot_token
+        token2 = (body.telegram_bot_token_2 or "").strip() or settings.telegram_bot_token_2
+        tokens = [t for t in (token1, token2) if t]
         main_id = (
             body.main_channel_id.strip()
             if body.main_channel_id is not None
@@ -252,7 +259,7 @@ def create_app(
         )
         try:
             res = test_telegram_setup(
-                bot_token=token,
+                bot_tokens=tokens,
                 main_channel_id=main_id,
                 large_channel_id=large_id,
             )

@@ -387,8 +387,15 @@
       <div class="card">
         <h2>۲. تنظیمات ربات تلگرام و کیفیت</h2>
         <div class="form-row">
-          <label for="botTokenInput">Telegram Bot Token <span id="tokenStatus" class="mono muted"></span></label>
+          <label for="botTokenInput">Telegram Bot Token 1 (اصلی) <span id="tokenStatus" class="mono muted"></span></label>
           <input id="botTokenInput" type="password" class="ltr" placeholder="برای تغییر توکن جدید را وارد کنید (در غیر این صورت خالی بگذارید)" />
+        </div>
+        <div class="form-row">
+          <div style="display:flex; justify-content:space-between; align-items:center;">
+            <label for="botToken2Input" style="margin-bottom:5px;">Telegram Bot Token 2 (اختیاری — ارسال چرخشی) <span id="token2Status" class="mono muted"></span></label>
+            <button id="clearBot2Btn" type="button" class="btn-danger btn-sm hidden" style="padding:2px 8px; font-size:11px; margin-bottom:4px;">حذف ربات ۲</button>
+          </div>
+          <input id="botToken2Input" type="password" class="ltr" placeholder="اختیاری: توکن ربات دوم (باید ادمین هر دو چنل باشد)" />
         </div>
         <div class="form-grid">
           <div class="form-row">
@@ -725,6 +732,8 @@
       }
 
       $("tokenStatus").textContent = cfg.has_bot_token ? `(ذخیره شده: ${cfg.bot_token_masked})` : "(تنظیم نشده)";
+      $("token2Status").textContent = cfg.has_bot_token_2 ? `(ذخیره شده: ${cfg.bot_token_2_masked})` : "(تنظیم نشده)";
+      $("clearBot2Btn").classList.toggle("hidden", !cfg.has_bot_token_2);
       $("mainChannelInput").value = cfg.main_channel_id || "";
       $("largeChannelInput").value = cfg.large_channel_id || "";
       $("bitrateSelect").value = cfg.audio_bitrate || "320";
@@ -975,6 +984,8 @@
         };
         const tok = $("botTokenInput").value.trim();
         if (tok) payload.telegram_bot_token = tok;
+        const tok2 = $("botToken2Input").value.trim();
+        if (tok2) payload.telegram_bot_token_2 = tok2;
 
         await api("/api/config", {
           method: "POST",
@@ -982,7 +993,22 @@
           body: JSON.stringify(payload),
         });
         $("botTokenInput").value = "";
+        $("botToken2Input").value = "";
         showToast("تنظیمات با موفقیت ذخیره شد.");
+        await loadConfig();
+      } catch (err) {
+        showToast(err.message, "err");
+      }
+    });
+
+    $("clearBot2Btn").addEventListener("click", async () => {
+      try {
+        await api("/api/config", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ clear_bot_token_2: true }),
+        });
+        showToast("توکن ربات دوم حذف شد.", "warn");
         await loadConfig();
       } catch (err) {
         showToast(err.message, "err");
@@ -995,6 +1021,7 @@
       try {
         const payload = {
           telegram_bot_token: $("botTokenInput").value.trim() || null,
+          telegram_bot_token_2: $("botToken2Input").value.trim() || null,
           main_channel_id: $("mainChannelInput").value.trim(),
           large_channel_id: $("largeChannelInput").value.trim(),
         };
@@ -1003,12 +1030,18 @@
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify(payload),
         });
-        const mStatus = r.main_channel.ok ? "✅" : "❌";
-        const lStatus = !r.large_channel.configured ? "⚪" : r.large_channel.ok ? "✅" : "❌";
-        resBox.innerHTML =
-          `ربات: <span class="mono ltr">${escapeHtml(r.bot_username)}</span> | ` +
-          `چنل اصلی: ${mStatus} ${escapeHtml(r.main_channel.message)} | ` +
-          `چنل &gt;20MB: ${lStatus} ${escapeHtml(r.large_channel.message)}`;
+        const botsList = r.bots || [r];
+        resBox.innerHTML = botsList
+          .map((b, i) => {
+            const mStatus = b.main_channel.ok ? "✅" : "❌";
+            const lStatus = !b.large_channel.configured ? "⚪" : b.large_channel.ok ? "✅" : "❌";
+            return (
+              `<div>ربات ${i + 1}: <span class="mono ltr">${escapeHtml(b.bot_username)}</span> | ` +
+              `چنل اصلی: ${mStatus} ${escapeHtml(b.main_channel.message)} | ` +
+              `چنل &gt;20MB: ${lStatus} ${escapeHtml(b.large_channel.message)}</div>`
+            );
+          })
+          .join("");
       } catch (err) {
         resBox.innerHTML = `<span style="color: #fca5a5;">❌ ${escapeHtml(err.message)}</span>`;
       }

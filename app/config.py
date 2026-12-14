@@ -17,11 +17,19 @@ DEFAULT_TEMP_DIR = Path(
 ).resolve()
 
 
+def _mask_token(token: str) -> str:
+    t = token.strip()
+    if len(t) > 10:
+        return f"{t[:6]}...{t[-4:]}"
+    return "***" if t else ""
+
+
 @dataclass
 class AppSettings:
     """User-editable settings persisted in data/config.json."""
 
     telegram_bot_token: str = ""
+    telegram_bot_token_2: str = ""
     main_channel_id: str = ""
     large_channel_id: str = ""
     audio_bitrate: str = "320"
@@ -32,6 +40,15 @@ class AppSettings:
     csv_filename: str = ""
     backup_csv_filename: str = ""
 
+    def get_bot_tokens(self) -> list[str]:
+        """Return deduplicated list of configured non-empty bot tokens."""
+        tokens: list[str] = []
+        for raw in (self.telegram_bot_token, self.telegram_bot_token_2):
+            tok = raw.strip()
+            if tok and tok not in tokens:
+                tokens.append(tok)
+        return tokens
+
     def to_public_dict(
         self,
         cookies_exists: bool,
@@ -39,17 +56,15 @@ class AppSettings:
         backup_csv_exists: bool = False,
     ) -> dict:
         """Return settings safe to expose to the frontend UI."""
-        token = self.telegram_bot_token.strip()
-        if len(token) > 10:
-            masked = f"{token[:6]}...{token[-4:]}"
-        elif token:
-            masked = "***"
-        else:
-            masked = ""
+        tok1 = self.telegram_bot_token.strip()
+        tok2 = self.telegram_bot_token_2.strip()
 
         return {
-            "has_bot_token": bool(token),
-            "bot_token_masked": masked,
+            "has_bot_token": bool(tok1),
+            "bot_token_masked": _mask_token(tok1),
+            "has_bot_token_2": bool(tok2),
+            "bot_token_2_masked": _mask_token(tok2),
+            "bot_count": len(self.get_bot_tokens()),
             "main_channel_id": self.main_channel_id,
             "large_channel_id": self.large_channel_id,
             "audio_bitrate": self.audio_bitrate,
@@ -106,6 +121,7 @@ class ConfigManager:
 
         return AppSettings(
             telegram_bot_token=os.environ.get("TELEGRAM_BOT_TOKEN", "").strip(),
+            telegram_bot_token_2=os.environ.get("TELEGRAM_BOT_TOKEN_2", "").strip(),
             main_channel_id=os.environ.get("MAIN_CHANNEL_ID", "").strip(),
             large_channel_id=os.environ.get("LARGE_CHANNEL_ID", "").strip(),
             audio_bitrate=bitrate,
@@ -149,6 +165,9 @@ class ConfigManager:
             telegram_bot_token=str(
                 raw.get("telegram_bot_token") or defaults.telegram_bot_token
             ).strip(),
+            telegram_bot_token_2=str(
+                raw.get("telegram_bot_token_2") or defaults.telegram_bot_token_2
+            ).strip(),
             main_channel_id=str(
                 raw.get("main_channel_id") if raw.get("main_channel_id") is not None else defaults.main_channel_id
             ).strip(),
@@ -177,6 +196,12 @@ class ConfigManager:
                     current["telegram_bot_token"] = token
             if updates.get("clear_bot_token"):
                 current["telegram_bot_token"] = ""
+            if "telegram_bot_token_2" in updates:
+                token2 = str(updates["telegram_bot_token_2"] or "").strip()
+                if token2:
+                    current["telegram_bot_token_2"] = token2
+            if updates.get("clear_bot_token_2"):
+                current["telegram_bot_token_2"] = ""
             if "main_channel_id" in updates and updates["main_channel_id"] is not None:
                 current["main_channel_id"] = str(updates["main_channel_id"]).strip()
             if "large_channel_id" in updates and updates["large_channel_id"] is not None:
