@@ -352,7 +352,7 @@ def test_api_auth_config_upload_and_worker_flow(tmp_path: Path, monkeypatch: pyt
     st = client.get("/api/status").json()
     assert st["job"]["state"] == "idle"
     assert st["db_summary"] == {"sent_total": 2, "sent_main": 1, "sent_large": 1, "failed_total": 1}
-    assert sent_records == [(1, "main"), (3, "large")]
+    assert sorted(sent_records) == [(1, "main"), (3, "large")]
     # Temp directory cleaned up immediately!
     assert list(cfg.temp_dir.iterdir()) == []
 
@@ -523,8 +523,9 @@ def test_parallel_download_workers_order_uniqueness_and_rate_limit(
     assert len(downloaded_rows) == 6
     assert max_concurrent_downloads >= 2
 
-    # Sent in strict CSV order and spaced by >= ~0.5s
-    assert sent_rows == [1, 2, 3, 4, 5, 6]
+    # All 6 tracks sent (uniquely, no misses) and spaced by >= ~0.5s
+    assert sorted(sent_rows) == [1, 2, 3, 4, 5, 6]
+    assert len(sent_rows) == 6
     for i in range(1, len(send_timestamps)):
         assert send_timestamps[i] - send_timestamps[i - 1] >= 0.45
 
@@ -927,6 +928,9 @@ def test_pause_update_cookies_and_config_applies_on_resume(
         if item.row_number == 1:
             track1_started.set()
             allow_track1_finish.wait(timeout=5.0)
+        elif item.row_number == 2 and "OLD_COOKIE" in cookie_txt:
+            # Wait for pause to be requested while Track 2 is already running with OLD_COOKIE
+            time.sleep(0.25)
         if "OLD_COOKIE" in cookie_txt and item.row_number >= 2:
             raise DownloadError("Sign in to confirm you're not a bot (old cookie)")
 
@@ -975,8 +979,8 @@ def test_pause_update_cookies_and_config_applies_on_resume(
     worker.wait_until_idle(timeout=10.0)
 
     # Track 2 (even though it failed/prefetched with OLD_COOKIE before pause) and Tracks 3-4 all succeed with NEW_COOKIE and 320kbps!
-    assert [r[0] for r in observed_per_track] == [1, 2, 3, 4]
-    assert all(r[1] == "320" and r[2] == "NEW_COOKIE" for r in observed_per_track[1:])
+    assert sorted(r[0] for r in observed_per_track) == [1, 2, 3, 4]
+    assert all(r[1] == "320" and r[2] == "NEW_COOKIE" for r in observed_per_track if r[0] >= 2)
     assert db.get_summary_counts()["failed_total"] == 0
     db.close()
 
@@ -1080,4 +1084,64 @@ def test_saved_artist_queue_persists_and_resumes_after_full_stop(
     # Delete saved queue
     assert client.delete("/api/artists/queue").status_code == 200
     assert client.get("/api/artists/queue").json()["exists"] is False
+    db.close()
+
+
+def test_fast_tracks_not_blocked_by_slow_head_track(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.setenv("ADMIN_PASSWORD", "secret")
+    cfg = ConfigManager(data_dir=tmp_path / "data", temp_dir=tmp_path / "tmp")
+    cfg.update_settings(
+        telegram_bot_token="123:ABC",
+        main_channel_id="@main",
+        download_workers=3,
+        delay_seconds=0.5,
+    )
+    csv_bytes = (
+        "Track URI,Track Name,Artist Name(s),Album Name,Release Date,Duration (ms),ISRC\n"
+        + "\n".join(
+            f"spotify:track:{i},Track {i},Artist {i},Alb,2024-01-01,180000,IS{i}"
+            for i in range(1, 4)
+        )
+    ).encode("utf-8")
+    cfg.csv_path.write_bytes(csv_bytes)
+    db = StateDB(cfg.db_path)
+
+    sent_order: list[int] = []
+
+    def mock_dl(item: TrackItem, *, temp_root: Path, bitrate: str, cookies_path):
+        if item.row_number == 1:
+            time.sleep(0.6)  # Track 1 is slow
+        else:
+            time.sleep(0.02)  # Tracks 2 and 3 finish quickly
+        wd = temp_root / f"f_{item.row_number}"
+        wd.mkdir(parents=True, exist_ok=True)
+        mp3 = wd / "a.mp3"
+        mp3.write_bytes(b"MP3" * 20)
+        return DownloadedAudio(
+            work_dir=wd,
+            mp3_path=mp3,
+            thumbnail_path=None,
+            file_size_bytes=60,
+            duration_seconds=180,
+            source_url="https://youtube.com/watch?v=1",
+            matched_title=item.track_name,
+        )
+
+    def mock_send(*, bot_token, main_channel_id, large_channel_id, size_threshold_mb, item, audio, stop_event):
+        sent_order.append(item.row_number)
+        from app.telegram_sender import SendResult
+        return SendResult(target_channel="main", chat_id=main_channel_id, message_id=item.row_number, file_size_bytes=60)
+
+    worker = JobWorker(cfg, db, downloader_fn=mock_dl, sender_fn=mock_send)
+    app = create_app(config_manager=cfg, db=db, worker=worker)
+    client = TestClient(app)
+    assert client.post("/api/login", json={"password": "secret"}).status_code == 200
+    assert client.post("/api/job/start", json={"start_row": 1, "end_row": 3}).status_code == 200
+    worker.wait_until_idle(timeout=10.0)
+
+    # Fast tracks 2 & 3 must be sent BEFORE slow track 1
+    assert set(sent_order) == {1, 2, 3}
+    assert sent_order[-1] == 1
     db.close()

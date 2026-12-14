@@ -4,8 +4,7 @@ from __future__ import annotations
 
 import threading
 import time
-from collections import deque
-from concurrent.futures import Future, ThreadPoolExecutor, TimeoutError as FuturesTimeoutError
+from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait as futures_wait
 from dataclasses import dataclass
 from typing import Callable
 
@@ -249,7 +248,8 @@ class JobWorker:
             active_epoch = self._settings_epoch
         num_workers = max(1, min(6, self.config.get_settings().download_workers))
         track_iter = iter(enumerate(tracks, start=1))
-        in_flight: deque[tuple[int, TrackItem, Future[DownloadedAudio], int]] = deque()
+        # Map active Future -> (idx, TrackItem, submit_epoch)
+        pending: dict[Future[DownloadedAudio], tuple[int, TrackItem, int]] = {}
         last_send_finished_at: float | None = None
         consecutive_bot_blocks = 0
 
@@ -257,7 +257,7 @@ class JobWorker:
         try:
             def submit_until_full() -> None:
                 while (
-                    len(in_flight) < num_workers
+                    len(pending) < num_workers
                     and not self._stop_event.is_set()
                     and not self._pause_event.is_set()
                 ):
@@ -266,7 +266,7 @@ class JobWorker:
                     except StopIteration:
                         break
                     fut = pool.submit(self._download_worker_task, next_item)
-                    in_flight.append((next_idx, next_item, fut, active_epoch))
+                    pending[fut] = (next_idx, next_item, active_epoch)
 
             def refresh_if_settings_changed() -> None:
                 nonlocal active_epoch, num_workers, pool
@@ -280,8 +280,8 @@ class JobWorker:
 
                 # Cancel/drain stale pre-fetched items and re-queue them with updated config/cookies
                 stale_items: list[tuple[int, TrackItem]] = []
-                while in_flight:
-                    s_idx, s_item, s_fut, _ = in_flight.popleft()
+                for s_fut, (s_idx, s_item, _) in list(pending.items()):
+                    pending.pop(s_fut, None)
                     s_fut.cancel()
                     if not s_fut.cancelled():
                         try:
@@ -301,41 +301,51 @@ class JobWorker:
                     if self._stop_event.is_set():
                         break
                     fut = pool.submit(self._download_worker_task, s_item)
-                    in_flight.append((s_idx, s_item, fut, active_epoch))
+                    pending[fut] = (s_idx, s_item, active_epoch)
 
             submit_until_full()
 
-            while in_flight:
+            while pending:
                 if not self._wait_if_paused():
                     break
                 if self._stop_event.is_set():
                     break
 
                 refresh_if_settings_changed()
-                # Refill pool if resumed after a pause before popping next item
                 submit_until_full()
+                if not pending:
+                    break
 
-                idx, item, fut, item_epoch = in_flight.popleft()
-                # Immediately queue the next track while this track downloads/uploads
+                # Wait for whichever download finishes first (no head-of-line blocking)
+                done_set: set[Future[DownloadedAudio]] = set()
+                while not self._stop_event.is_set() and not self._pause_event.is_set():
+                    done_set, _ = futures_wait(
+                        pending.keys(), timeout=0.25, return_when=FIRST_COMPLETED
+                    )
+                    if done_set:
+                        break
+
+                if self._stop_event.is_set():
+                    break
+                if self._pause_event.is_set():
+                    continue
+
+                fut = next(iter(done_set))
+                idx, item, item_epoch = pending.pop(fut)
+                # Immediately queue the next track on the freed worker
                 submit_until_full()
 
                 label = f"[#{item.row_number}] {item.artists_display} - {item.track_name}"
                 with self._lock:
                     self._current_track = label
                     self._current_step = (
-                        f"در حال دانلود ({idx}/{len(tracks)} | {num_workers} ورکر هم‌زمان)"
+                        f"آماده‌سازی برای ارسال ({idx}/{len(tracks)} | {num_workers} ورکر هم‌زمان)"
                     )
 
                 audio: DownloadedAudio | None = None
                 try:
-                    # Poll future briefly so Stop cancels immediately
                     try:
-                        while not self._stop_event.is_set():
-                            try:
-                                audio = fut.result(timeout=0.25)
-                                break
-                            except FuturesTimeoutError:
-                                continue
+                        audio = fut.result()
                     except DownloadError:
                         # If cookies/settings were updated while this pre-fetched future failed, retry once with new settings
                         with self._lock:
@@ -470,10 +480,10 @@ class JobWorker:
                 )
         finally:
             # Cancel unstarted futures, wait for running downloads, and clean up any remaining temp dirs
-            for _, _, f, _ in in_flight:
+            for f in pending:
                 f.cancel()
             pool.shutdown(wait=True, cancel_futures=True)
-            for _, _, f, _ in in_flight:
+            for f in pending:
                 if f.done() and not f.cancelled():
                     try:
                         leftover = f.result()
