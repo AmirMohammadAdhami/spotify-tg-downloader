@@ -9,7 +9,7 @@ from collections import Counter
 from dataclasses import dataclass
 from pathlib import Path
 
-from app.csv_parser import TrackItem
+from app.csv_parser import TrackItem, _xlsx_bytes_to_rows
 
 _ARABIC_TO_PERSIAN = str.maketrans({"ي": "ی", "ك": "ک", "ة": "ه", "\u200c": " "})
 
@@ -144,14 +144,20 @@ def _pick(row: dict[str, str], keys: tuple[str, ...]) -> str:
 
 
 def parse_backup_csv_bytes(data: bytes) -> BackupIndex:
-    """Parse a backup tracks CSV (e.g. Track Name, Artist Name(s)) into a BackupIndex."""
-    text = data.decode("utf-8-sig", errors="replace")
-    reader = csv.DictReader(io.StringIO(text))
-    if not reader.fieldnames:
-        raise ValueError("فایل دیتابیس بکاپ خالی است یا هدر ندارد.")
+    """Parse a backup tracks CSV/XLSX (e.g. Track Name, Artist Name(s)) into a BackupIndex."""
+    if data[:4] == b"PK\x03\x04":
+        rows_iter = _xlsx_bytes_to_rows(data)
+        if not rows_iter:
+            raise ValueError("فایل اکسل بکاپ خالی است یا هدر ندارد.")
+    else:
+        text = data.decode("utf-8-sig", errors="replace")
+        reader = csv.DictReader(io.StringIO(text, newline=""))
+        if not reader.fieldnames:
+            raise ValueError("فایل دیتابیس بکاپ خالی است یا هدر ندارد.")
+        rows_iter = reader
 
     entries: list[BackupEntry] = []
-    for row in reader:
+    for row in rows_iter:
         cleaned = {
             (k.strip() if k else ""): (v.strip() if isinstance(v, str) else "")
             for k, v in row.items()

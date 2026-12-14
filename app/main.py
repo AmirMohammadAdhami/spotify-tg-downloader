@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import csv
 import hashlib
 import hmac
 import json
@@ -273,7 +274,7 @@ def create_app(
             raise HTTPException(status_code=400, detail="فایل خالی است.")
         try:
             tracks = parse_csv_bytes(content)
-        except ValueError as exc:
+        except (ValueError, csv.Error) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
         tmp_path = cfg.data_dir / "current.csv.tmp"
@@ -370,7 +371,7 @@ def create_app(
             raise HTTPException(status_code=400, detail="فایل بکاپ خالی است.")
         try:
             idx = parse_backup_csv_bytes(content)
-        except ValueError as exc:
+        except (ValueError, csv.Error) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
         tmp_path = cfg.data_dir / "backup.csv.tmp"

@@ -61,27 +61,41 @@ def _extract_track_id(track_uri: str) -> str:
     return ""
 
 
-def parse_csv_bytes(data: bytes) -> list[TrackItem]:
-    """Parse raw CSV bytes into normalized TrackItem instances."""
-    text = data.decode("utf-8-sig", errors="replace")
-    return parse_csv_text(text)
+def _xlsx_bytes_to_rows(data: bytes) -> list[dict[str, str]]:
+    """Read rows from an Excel .xlsx workbook into dict rows keyed by header."""
+    import openpyxl
+
+    wb = openpyxl.load_workbook(io.BytesIO(data), read_only=True, data_only=True)
+    try:
+        ws = wb.active
+        if ws is None:
+            return []
+        rows_iter = ws.iter_rows(values_only=True)
+        try:
+            header_raw = next(rows_iter)
+        except StopIteration:
+            return []
+        headers = [str(h).strip() if h is not None else "" for h in header_raw]
+        if not any(headers):
+            return []
+
+        out: list[dict[str, str]] = []
+        for row_vals in rows_iter:
+            row_dict: dict[str, str] = {}
+            for col_name, val in zip(headers, row_vals):
+                if col_name:
+                    row_dict[col_name] = "" if val is None else str(val).strip()
+            out.append(row_dict)
+        return out
+    finally:
+        wb.close()
 
 
-def parse_csv_file(path: Path) -> list[TrackItem]:
-    """Parse a CSV file from disk."""
-    return parse_csv_bytes(path.read_bytes())
-
-
-def parse_csv_text(text: str) -> list[TrackItem]:
-    """Parse CSV string content into TrackItem records."""
-    reader = csv.DictReader(io.StringIO(text))
-    if not reader.fieldnames:
-        raise ValueError("CSV file is empty or missing header row.")
-
+def _rows_to_track_items(rows: Iterable[dict[str, str]]) -> list[TrackItem]:
     items: list[TrackItem] = []
-    for idx, raw_row in enumerate(reader, start=1):
+    for idx, raw_row in enumerate(rows, start=1):
         cleaned_row = {
-            (k.strip() if k else ""): (v.strip() if isinstance(v, str) else "")
+            (k.strip() if k else ""): (v.strip() if isinstance(v, str) else str(v).strip() if v is not None else "")
             for k, v in raw_row.items()
             if k is not None
         }
@@ -128,8 +142,33 @@ def parse_csv_text(text: str) -> list[TrackItem]:
         )
 
     if not items:
-        raise ValueError("No valid tracks found in CSV. Expected columns like 'Track Name' and 'Artist Name(s)'.")
+        raise ValueError("No valid tracks found in file. Expected columns like 'Track Name' and 'Artist Name(s)'.")
     return items
+
+
+def parse_csv_bytes(data: bytes) -> list[TrackItem]:
+    """Parse raw CSV or XLSX bytes into normalized TrackItem instances."""
+    if data[:4] == b"PK\x03\x04":
+        rows = _xlsx_bytes_to_rows(data)
+        if not rows:
+            raise ValueError("Excel file is empty or missing header row.")
+        return _rows_to_track_items(rows)
+
+    text = data.decode("utf-8-sig", errors="replace")
+    return parse_csv_text(text)
+
+
+def parse_csv_file(path: Path) -> list[TrackItem]:
+    """Parse a CSV/XLSX file from disk."""
+    return parse_csv_bytes(path.read_bytes())
+
+
+def parse_csv_text(text: str) -> list[TrackItem]:
+    """Parse CSV string content into TrackItem records."""
+    reader = csv.DictReader(io.StringIO(text, newline=""))
+    if not reader.fieldnames:
+        raise ValueError("CSV file is empty or missing header row.")
+    return _rows_to_track_items(reader)
 
 
 @dataclass
