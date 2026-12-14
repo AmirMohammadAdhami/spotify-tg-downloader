@@ -41,6 +41,7 @@ class ConfigUpdateRequest(BaseModel):
     clear_bot_token_2: bool = False
     main_channel_id: str | None = None
     large_channel_id: str | None = None
+    admin_chat_id: str | None = None
     audio_bitrate: str | None = None
     delay_seconds: float | None = Field(default=None, ge=0.5, le=60.0)
     size_threshold_mb: float | None = Field(default=None, ge=1.0, le=48.0)
@@ -53,6 +54,8 @@ class TelegramTestRequest(BaseModel):
     telegram_bot_token_2: str | None = None
     main_channel_id: str | None = None
     large_channel_id: str | None = None
+    admin_chat_id: str | None = None
+    admin_chat_id: str | None = None
 
 
 class StartJobRequest(BaseModel):
@@ -222,6 +225,7 @@ def create_app(
             clear_bot_token_2=body.clear_bot_token_2,
             main_channel_id=body.main_channel_id,
             large_channel_id=body.large_channel_id,
+            admin_chat_id=body.admin_chat_id,
             audio_bitrate=body.audio_bitrate,
             delay_seconds=body.delay_seconds,
             size_threshold_mb=body.size_threshold_mb,
@@ -257,11 +261,17 @@ def create_app(
             if body.large_channel_id is not None
             else settings.large_channel_id
         )
+        admin_cid = (
+            body.admin_chat_id.strip()
+            if body.admin_chat_id is not None
+            else settings.admin_chat_id
+        )
         try:
             res = test_telegram_setup(
                 bot_tokens=tokens,
                 main_channel_id=main_id,
                 large_channel_id=large_id,
+                admin_chat_id=admin_cid,
             )
             return res
         except TelegramConfigError as exc:

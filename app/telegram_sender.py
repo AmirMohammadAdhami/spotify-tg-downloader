@@ -263,12 +263,39 @@ def _test_single_bot(
     }
 
 
+def send_error_alert(bot_token: str, admin_chat_id: str, text: str) -> tuple[bool, str]:
+    """Send a best-effort error notification message strictly to the admin's private chat via Bot 1."""
+    token = bot_token.strip()
+    chat_id = admin_chat_id.strip()
+    if not token or not chat_id:
+        return False, "Admin Chat ID or Bot 1 Token not configured"
+
+    url = f"https://api.telegram.org/bot{token}/sendMessage"
+    try:
+        with httpx.Client(timeout=8.0) as client:
+            resp = client.post(
+                url,
+                data={
+                    "chat_id": chat_id,
+                    "text": text[:4000],
+                    "disable_web_page_preview": "true",
+                },
+            )
+        payload = resp.json()
+        if resp.status_code == 200 and payload.get("ok"):
+            return True, "پیام تست به پیوی شما ارسال شد"
+        return False, str(payload.get("description") or f"HTTP {resp.status_code}")
+    except Exception as exc:
+        return False, str(exc)
+
+
 def test_telegram_setup(
     *,
     bot_token: str = "",
     bot_tokens: list[str] | None = None,
     main_channel_id: str,
     large_channel_id: str,
+    admin_chat_id: str = "",
 ) -> dict[str, Any]:
     """Validate one or more bot tokens and check access/admin rights on configured channels."""
     tokens = [t.strip() for t in (bot_tokens or []) if t and t.strip()]
@@ -286,9 +313,19 @@ def test_telegram_setup(
         for tok in tokens
     ]
     primary = bots_results[0]
+
+    dm_result: dict[str, Any]
+    cid = admin_chat_id.strip()
+    if not cid:
+        dm_result = {"configured": False, "ok": False, "message": "تنظیم نشده"}
+    else:
+        ok, msg = send_error_alert(tokens[0], cid, "✅ تست اتصال ربات ۱ به پیوی شما برقرار است.")
+        dm_result = {"configured": True, "ok": ok, "chat_id": cid, "message": msg}
+
     return {
         "bot_username": primary["bot_username"],
         "main_channel": primary["main_channel"],
         "large_channel": primary["large_channel"],
         "bots": bots_results,
+        "admin_dm": dm_result,
     }

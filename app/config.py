@@ -32,6 +32,7 @@ class AppSettings:
     telegram_bot_token_2: str = ""
     main_channel_id: str = ""
     large_channel_id: str = ""
+    admin_chat_id: str = ""
     audio_bitrate: str = "320"
     delay_seconds: float = 3.5
     size_threshold_mb: float = 20.0
@@ -67,6 +68,7 @@ class AppSettings:
             "bot_count": len(self.get_bot_tokens()),
             "main_channel_id": self.main_channel_id,
             "large_channel_id": self.large_channel_id,
+            "admin_chat_id": self.admin_chat_id,
             "audio_bitrate": self.audio_bitrate,
             "delay_seconds": self.delay_seconds,
             "size_threshold_mb": self.size_threshold_mb,
@@ -124,6 +126,7 @@ class ConfigManager:
             telegram_bot_token_2=os.environ.get("TELEGRAM_BOT_TOKEN_2", "").strip(),
             main_channel_id=os.environ.get("MAIN_CHANNEL_ID", "").strip(),
             large_channel_id=os.environ.get("LARGE_CHANNEL_ID", "").strip(),
+            admin_chat_id=os.environ.get("ADMIN_CHAT_ID", "").strip(),
             audio_bitrate=bitrate,
             delay_seconds=max(0.5, min(60.0, delay)),
             size_threshold_mb=max(1.0, min(48.0, threshold)),
@@ -174,6 +177,9 @@ class ConfigManager:
             large_channel_id=str(
                 raw.get("large_channel_id") if raw.get("large_channel_id") is not None else defaults.large_channel_id
             ).strip(),
+            admin_chat_id=str(
+                raw.get("admin_chat_id") if raw.get("admin_chat_id") is not None else defaults.admin_chat_id
+            ).strip(),
             audio_bitrate=bitrate,
             delay_seconds=max(0.5, min(60.0, delay)),
             size_threshold_mb=max(1.0, min(48.0, threshold)),
@@ -206,6 +212,8 @@ class ConfigManager:
                 current["main_channel_id"] = str(updates["main_channel_id"]).strip()
             if "large_channel_id" in updates and updates["large_channel_id"] is not None:
                 current["large_channel_id"] = str(updates["large_channel_id"]).strip()
+            if "admin_chat_id" in updates and updates["admin_chat_id"] is not None:
+                current["admin_chat_id"] = str(updates["admin_chat_id"]).strip()
             if "audio_bitrate" in updates and updates["audio_bitrate"] is not None:
                 br = str(updates["audio_bitrate"]).strip()
                 if br in self.VALID_BITRATES:

@@ -407,6 +407,10 @@
             <input id="largeChannelInput" type="text" class="ltr" placeholder="@my_large_music یا -1009876543210" />
           </div>
         </div>
+        <div class="form-row">
+          <label for="adminChatIdInput">آیدی عددی پیوی شما برای دریافت ارورها (فقط از ربات ۱ — اختیاری)</label>
+          <input id="adminChatIdInput" type="text" class="ltr" placeholder="مثلاً 123456789 (از @userinfobot بگیرید و حتماً در پیوی ربات ۱ /start بزنید)" />
+        </div>
         <div class="form-grid">
           <div class="form-row">
             <label for="bitrateSelect">کیفیت MP3</label>
@@ -736,6 +740,7 @@
       $("clearBot2Btn").classList.toggle("hidden", !cfg.has_bot_token_2);
       $("mainChannelInput").value = cfg.main_channel_id || "";
       $("largeChannelInput").value = cfg.large_channel_id || "";
+      $("adminChatIdInput").value = cfg.admin_chat_id || "";
       $("bitrateSelect").value = cfg.audio_bitrate || "320";
       $("workersInput").value = cfg.download_workers ?? 3;
       $("delayInput").value = cfg.delay_seconds ?? 3.5;
@@ -976,6 +981,7 @@
         const payload = {
           main_channel_id: $("mainChannelInput").value.trim(),
           large_channel_id: $("largeChannelInput").value.trim(),
+          admin_chat_id: $("adminChatIdInput").value.trim(),
           audio_bitrate: $("bitrateSelect").value,
           download_workers: parseInt($("workersInput").value || "3", 10),
           delay_seconds: parseFloat($("delayInput").value || "3.5"),
@@ -1024,6 +1030,7 @@
           telegram_bot_token_2: $("botToken2Input").value.trim() || null,
           main_channel_id: $("mainChannelInput").value.trim(),
           large_channel_id: $("largeChannelInput").value.trim(),
+          admin_chat_id: $("adminChatIdInput").value.trim(),
         };
         const r = await api("/api/test-telegram", {
           method: "POST",
@@ -1031,6 +1038,9 @@
           body: JSON.stringify(payload),
         });
         const botsList = r.bots || [r];
+        const dmHtml = r.admin_dm && r.admin_dm.configured
+          ? `<div>پیوی ارورها (ربات ۱): ${r.admin_dm.ok ? "✅" : "❌"} ${escapeHtml(r.admin_dm.message)}</div>`
+          : "";
         resBox.innerHTML = botsList
           .map((b, i) => {
             const mStatus = b.main_channel.ok ? "✅" : "❌";
@@ -1041,7 +1051,7 @@
               `چنل &gt;20MB: ${lStatus} ${escapeHtml(b.large_channel.message)}</div>`
             );
           })
-          .join("");
+          .join("") + dmHtml;
       } catch (err) {
         resBox.innerHTML = `<span style="color: #fca5a5;">❌ ${escapeHtml(err.message)}</span>`;
       }

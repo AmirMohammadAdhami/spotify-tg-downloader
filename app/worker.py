@@ -19,6 +19,7 @@ from app.telegram_sender import (
     TelegramSendError,
     _sleep_interruptible,
     send_audio_to_telegram,
+    send_error_alert,
 )
 
 
@@ -37,6 +38,7 @@ class JobFilterOptions:
 
 DownloaderFn = Callable[..., DownloadedAudio]
 SenderFn = Callable[..., object]
+AlertFn = Callable[[str, str, str], object]
 
 
 class JobWorker:
@@ -49,11 +51,13 @@ class JobWorker:
         *,
         downloader_fn: DownloaderFn = download_and_prepare_track,
         sender_fn: SenderFn = send_audio_to_telegram,
+        alert_fn: AlertFn = send_error_alert,
     ) -> None:
         self.config = config
         self.db = db
         self._downloader_fn = downloader_fn
         self._sender_fn = sender_fn
+        self._alert_fn = alert_fn
 
         self._lock = threading.Lock()
         self._thread: threading.Thread | None = None
@@ -87,6 +91,18 @@ class JobWorker:
 
     def _log(self, level: str, message: str) -> None:
         self.db.add_log(level, message)
+
+    def _send_admin_alert(self, message: str) -> None:
+        """Send error alert strictly via Bot 1 to admin_chat_id (never to channels)."""
+        settings = self.config.get_settings()
+        bot1_token = settings.telegram_bot_token.strip()
+        admin_chat_id = settings.admin_chat_id.strip()
+        if not bot1_token or not admin_chat_id:
+            return
+        try:
+            self._alert_fn(bot1_token, admin_chat_id, message)
+        except Exception:
+            pass
 
     def start(
         self,
@@ -499,6 +515,7 @@ class JobWorker:
                     with self._lock:
                         self._last_error = msg
                     self._log("ERROR", f"خطای تنظیمات تلگرام — توقف خودکار: {msg}")
+                    self._send_admin_alert(f"🚨 خطای تنظیمات تلگرام — توقف خودکار:\n{msg}")
                     self._stop_event.set()
                     break
                 except (DownloadError, TelegramSendError, Exception) as exc:
@@ -511,6 +528,7 @@ class JobWorker:
                         self._failed_count += 1
                         self._last_error = f"{label}: {err_msg}"
                     self._log("ERROR", f"ناموفق {label} -> {err_msg}")
+                    self._send_admin_alert(f"❌ ناموفق {label}\nعلت: {err_msg}")
 
                     low_err = err_msg.lower()
                     if "sign in to confirm" in low_err or "not a bot" in low_err:
@@ -525,6 +543,9 @@ class JobWorker:
                             self._log(
                                 "WARNING",
                                 "یوتیوب ۳ بار پیاپی خطای Bot Check داد. صف خودکار Pause شد — لطفاً cookies.txt جدید (از پنجره Incognito) آپلود کرده و دکمه Resume را بزنید.",
+                            )
+                            self._send_admin_alert(
+                                "⚠️ توقف موقت خودکار (Pause):\nیوتیوب ۳ بار پیاپی خطای Bot Check داد. لطفاً cookies.txt جدید آپلود کرده و Resume بزنید."
                             )
                             consecutive_bot_blocks = 0
                     else:

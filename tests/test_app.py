@@ -1234,3 +1234,47 @@ def test_two_bot_round_robin_and_floodwait_failover(
     assert r2.json()["has_bot_token_2"] is False
     assert r2.json()["bot_count"] == 1
     db.close()
+
+
+def test_error_alerts_sent_only_to_admin_pv_via_bot1(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.setenv("ADMIN_PASSWORD", "secret")
+    cfg = ConfigManager(data_dir=tmp_path / "data", temp_dir=tmp_path / "tmp")
+    cfg.update_settings(
+        telegram_bot_token="111:BOT1",
+        telegram_bot_token_2="222:BOT2",
+        main_channel_id="@main",
+        admin_chat_id="987654321",
+        download_workers=1,
+        delay_seconds=0.5,
+    )
+    csv_bytes = (
+        "Track URI,Track Name,Artist Name(s),Album Name,Release Date,Duration (ms),ISRC\n"
+        'spotify:track:1,Broken Track,Artist 1,Alb,2024-01-01,180000,IS1\n'
+    ).encode("utf-8")
+    cfg.csv_path.write_bytes(csv_bytes)
+    db = StateDB(cfg.db_path)
+
+    alerts: list[tuple[str, str, str]] = []
+
+    def mock_dl(item: TrackItem, *, temp_root: Path, bitrate: str, cookies_path):
+        raise DownloadError("No matching audio found on YouTube.")
+
+    def mock_alert(bot_token: str, chat_id: str, text: str):
+        alerts.append((bot_token, chat_id, text))
+        return True, "ok"
+
+    worker = JobWorker(cfg, db, downloader_fn=mock_dl, alert_fn=mock_alert)
+    app = create_app(config_manager=cfg, db=db, worker=worker)
+    client = TestClient(app)
+    assert client.post("/api/login", json={"password": "secret"}).status_code == 200
+
+    assert client.post("/api/job/start", json={"start_row": 1, "end_row": 1}).status_code == 200
+    worker.wait_until_idle(timeout=5.0)
+
+    assert len(alerts) == 1
+    assert alerts[0][0] == "111:BOT1"
+    assert alerts[0][1] == "987654321"
+    assert "Broken Track" in alerts[0][2]
+    db.close()
