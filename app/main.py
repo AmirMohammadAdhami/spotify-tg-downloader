@@ -421,28 +421,22 @@ def create_app(
             "artists": filtered[:limit],
         }
 
-    def _run_artist_discovery(body: ArtistDiscoverRequest) -> dict[str, Any]:
-        cleaned = [a.strip() for a in body.artists if a and a.strip()]
-        if not cleaned:
-            raise HTTPException(status_code=400, detail="حداقل یک نام آرتیست وارد یا انتخاب کنید.")
-
-        try:
-            disc = artist_fetcher_fn(cleaned, recent_days=body.recent_days)
-        except ValueError as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
-        except Exception as exc:
-            raise HTTPException(status_code=502, detail=f"خطا در دریافت لیست آهنگ‌ها: {exc}") from exc
-
-        backup_idx = _load_backup_index() if body.exclude_backup else None
-        sent_uris = state_db.get_sent_uris() if body.skip_sent else set()
-        sent_idx = state_db.get_sent_backup_index() if body.skip_sent else None
+    def _evaluate_artist_tracks(
+        tracks: list[TrackItem],
+        *,
+        exclude_backup: bool,
+        skip_sent: bool,
+    ) -> tuple[list[TrackItem], int, int, list[dict[str, Any]]]:
+        backup_idx = _load_backup_index() if exclude_backup else None
+        sent_uris = state_db.get_sent_uris() if skip_sent else set()
+        sent_idx = state_db.get_sent_backup_index() if skip_sent else None
 
         ready_tracks: list[TrackItem] = []
         skipped_in_backup = 0
         skipped_already_sent = 0
         items_preview: list[dict[str, Any]] = []
 
-        for t in disc.tracks:
+        for t in tracks:
             in_backup = backup_idx is not None and backup_idx.contains_item(t)
             already_sent = (
                 (t.track_uri in sent_uris)
@@ -469,6 +463,70 @@ def create_app(
                     "status": st,
                 }
             )
+        return ready_tracks, skipped_in_backup, skipped_already_sent, items_preview
+
+    def _save_artist_queue(
+        *,
+        artists: list[str],
+        recent_days: int | None,
+        exclude_backup: bool,
+        skip_sent: bool,
+        tracks: list[TrackItem],
+    ) -> None:
+        payload = {
+            "artists": artists,
+            "recent_days": recent_days,
+            "exclude_backup": exclude_backup,
+            "skip_sent": skip_sent,
+            "created_at": time.strftime("%Y-%m-%d %H:%M:%S UTC", time.gmtime()),
+            "tracks": [t.to_dict() for t in tracks],
+        }
+        tmp = cfg.data_dir / "artist_queue.json.tmp"
+        tmp.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+        tmp.replace(cfg.artist_queue_path)
+
+    def _load_artist_queue() -> dict[str, Any] | None:
+        if not cfg.artist_queue_path.exists():
+            return None
+        try:
+            raw = json.loads(cfg.artist_queue_path.read_text(encoding="utf-8"))
+            tracks = [TrackItem.from_dict(d) for d in (raw.get("tracks") or [])]
+            return {
+                "artists": list(raw.get("artists") or []),
+                "recent_days": raw.get("recent_days"),
+                "exclude_backup": bool(raw.get("exclude_backup", True)),
+                "skip_sent": bool(raw.get("skip_sent", True)),
+                "created_at": str(raw.get("created_at") or ""),
+                "tracks": tracks,
+            }
+        except Exception:
+            return None
+
+    def _run_artist_discovery(body: ArtistDiscoverRequest) -> dict[str, Any]:
+        cleaned = [a.strip() for a in body.artists if a and a.strip()]
+        if not cleaned:
+            raise HTTPException(status_code=400, detail="حداقل یک نام آرتیست وارد یا انتخاب کنید.")
+
+        try:
+            disc = artist_fetcher_fn(cleaned, recent_days=body.recent_days)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except Exception as exc:
+            raise HTTPException(status_code=502, detail=f"خطا در دریافت لیست آهنگ‌ها: {exc}") from exc
+
+        _save_artist_queue(
+            artists=cleaned,
+            recent_days=body.recent_days,
+            exclude_backup=body.exclude_backup,
+            skip_sent=body.skip_sent,
+            tracks=disc.tracks,
+        )
+
+        ready_tracks, skipped_in_backup, skipped_already_sent, items_preview = _evaluate_artist_tracks(
+            disc.tracks,
+            exclude_backup=body.exclude_backup,
+            skip_sent=body.skip_sent,
+        )
 
         backup_mtime = cfg.backup_csv_path.stat().st_mtime if cfg.backup_csv_path.exists() else 0.0
         cache_key = (
@@ -497,6 +555,67 @@ def create_app(
     @app.post("/api/artists/discover", dependencies=[Depends(require_auth)])
     def discover_artists(body: ArtistDiscoverRequest) -> dict[str, Any]:
         return _run_artist_discovery(body)
+
+    @app.get("/api/artists/queue", dependencies=[Depends(require_auth)])
+    def get_saved_artist_queue() -> dict[str, Any]:
+        saved = _load_artist_queue()
+        if not saved:
+            return {"exists": False}
+        ready_tracks, skipped_in_backup, skipped_already_sent, items_preview = _evaluate_artist_tracks(
+            saved["tracks"],
+            exclude_backup=saved["exclude_backup"],
+            skip_sent=saved["skip_sent"],
+        )
+        return {
+            "exists": True,
+            "artists": saved["artists"],
+            "recent_days": saved["recent_days"],
+            "exclude_backup": saved["exclude_backup"],
+            "skip_sent": saved["skip_sent"],
+            "created_at": saved["created_at"],
+            "total_found": len(saved["tracks"]),
+            "skipped_in_backup": skipped_in_backup,
+            "skipped_already_sent": skipped_already_sent,
+            "ready_count": len(ready_tracks),
+            "tracks": items_preview[:300],
+        }
+
+    @app.post("/api/artists/queue/resume", dependencies=[Depends(require_auth)])
+    def resume_saved_artist_queue(body: RetryFailedRequest | None = None) -> dict[str, Any]:
+        saved = _load_artist_queue()
+        if not saved:
+            raise HTTPException(status_code=404, detail="صف ذخیره‌شده‌ای برای آرتیست‌ها وجود ندارد.")
+        ready_tracks, skipped_in_backup, skipped_already_sent, _ = _evaluate_artist_tracks(
+            saved["tracks"],
+            exclude_backup=saved["exclude_backup"],
+            skip_sent=saved["skip_sent"],
+        )
+        if not ready_tracks:
+            raise HTTPException(
+                status_code=400,
+                detail="تمام آهنگ‌های این صف قبلاً ارسال شده‌اند یا در بکاپ هستند.",
+            )
+        try:
+            return job_worker.start(
+                JobFilterOptions(
+                    limit=body.limit if body else None,
+                    skip_sent=saved["skip_sent"],
+                    exclude_backup=saved["exclude_backup"],
+                    mode="artist",
+                ),
+                custom_tracks=ready_tracks,
+                custom_matched=len(saved["tracks"]),
+                custom_skipped=skipped_in_backup + skipped_already_sent,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except RuntimeError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+    @app.delete("/api/artists/queue", dependencies=[Depends(require_auth)])
+    def delete_saved_artist_queue() -> dict[str, bool]:
+        cfg.artist_queue_path.unlink(missing_ok=True)
+        return {"exists": False}
 
     @app.post("/api/artists/start", dependencies=[Depends(require_auth)])
     def start_artists_job(body: ArtistStartRequest) -> dict[str, Any]:

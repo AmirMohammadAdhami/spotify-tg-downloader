@@ -80,6 +80,7 @@ class ConfigManager:
         self.db_path = self.data_dir / "state.db"
         self.csv_path = self.data_dir / "current.csv"
         self.backup_csv_path = self.data_dir / "backup.csv"
+        self.artist_queue_path = self.data_dir / "artist_queue.json"
         self.cookies_path = self.data_dir / "cookies.txt"
         self.secret_path = self.data_dir / ".session_secret"
 

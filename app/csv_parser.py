@@ -42,6 +42,37 @@ class TrackItem:
     def duration_seconds(self) -> int:
         return max(0, round(self.duration_ms / 1000))
 
+    def to_dict(self) -> dict:
+        return {
+            "row_number": self.row_number,
+            "track_uri": self.track_uri,
+            "track_id": self.track_id,
+            "track_name": self.track_name,
+            "artist_names": self.artist_names,
+            "album_name": self.album_name,
+            "release_date": self.release_date,
+            "duration_ms": self.duration_ms,
+            "isrc": self.isrc,
+            "raw_row": self.raw_row,
+            "cover_url": self.cover_url,
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict) -> TrackItem:
+        return cls(
+            row_number=int(data.get("row_number") or 0),
+            track_uri=str(data.get("track_uri") or ""),
+            track_id=str(data.get("track_id") or ""),
+            track_name=str(data.get("track_name") or "Unknown Track"),
+            artist_names=str(data.get("artist_names") or "Unknown Artist"),
+            album_name=str(data.get("album_name") or ""),
+            release_date=str(data.get("release_date") or ""),
+            duration_ms=int(data.get("duration_ms") or 0),
+            isrc=str(data.get("isrc") or ""),
+            raw_row=dict(data.get("raw_row") or {}),
+            cover_url=str(data.get("cover_url") or ""),
+        )
+
 
 def _pick_column(row: dict[str, str], candidates: tuple[str, ...]) -> str:
     lower_map = {k.strip().lower(): v for k, v in row.items() if k is not None}

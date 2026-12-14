@@ -490,6 +490,18 @@
         <span class="muted">جستجو از منابع رسمی موزیک (Deezer / iTunes) + تطبیق خودکار با دیتابیس بکاپ</span>
       </div>
 
+      <div id="savedArtistQueueBox" class="file-box hidden" style="border-style: solid; border-color: rgba(29, 185, 84, 0.45); background: rgba(29, 185, 84, 0.06);">
+        <div>
+          <div><strong>صف ذخیره‌شده آرتیست‌ها روی سرور</strong></div>
+          <div id="savedArtistQueueInfo" class="muted"></div>
+        </div>
+        <div class="btn-row">
+          <button id="resumeArtistQueueBtn" class="btn-primary btn-sm">ادامه دانلود باقی‌مانده</button>
+          <button id="showArtistQueueBtn" class="btn-info btn-sm">نمایش لیست</button>
+          <button id="deleteArtistQueueBtn" class="btn-danger btn-sm">حذف صف ذخیره‌شده</button>
+        </div>
+      </div>
+
       <div class="grid-2" style="margin-bottom: 12px;">
         <!-- Single / Manual Artist -->
         <div style="background: var(--surface-2); border: 1px solid var(--border); border-radius: 10px; padding: 14px;">
@@ -625,6 +637,7 @@
     let previewTimer = null;
     let pollTimer = null;
     let backupArtistsCache = [];
+    let lastJobState = "idle";
     const selectedArtists = new Set();
 
     function escapeHtml(str) {
@@ -682,6 +695,7 @@
       $("appView").classList.remove("hidden");
       await loadConfig();
       await loadBackupArtists();
+      await loadArtistQueue();
       await refreshStatus();
       await refreshPreview();
       if (!pollTimer) {
@@ -806,9 +820,15 @@
         $("retryFailedBtn").disabled = j.state !== "idle";
         $("startSingleArtistBtn").disabled = j.state !== "idle";
         $("startSelectedArtistsBtn").disabled = j.state !== "idle";
+        $("resumeArtistQueueBtn").disabled = j.state !== "idle";
         $("pauseBtn").disabled = j.state !== "running";
         $("resumeBtn").disabled = j.state !== "paused";
         $("stopBtn").disabled = j.state === "idle" || j.state === "stopping";
+
+        if (lastJobState !== "idle" && j.state === "idle") {
+          loadArtistQueue();
+        }
+        lastJobState = j.state;
 
         // Progress bar
         $("progressPercent").textContent = `${j.percent}%`;
@@ -1169,6 +1189,61 @@
         .filter(Boolean);
     }
 
+    let lastSavedQueueData = null;
+
+    async function loadArtistQueue() {
+      try {
+        const q = await api("/api/artists/queue");
+        lastSavedQueueData = q;
+        const box = $("savedArtistQueueBox");
+        if (!q.exists) {
+          box.classList.add("hidden");
+          return;
+        }
+        box.classList.remove("hidden");
+        const names = (q.artists || []).slice(0, 5).join("، ") + ((q.artists || []).length > 5 ? " ..." : "");
+        const daysLabel = q.recent_days ? ` (${q.recent_days} روز اخیر)` : " (کل دیسکوگرافی)";
+        $("savedArtistQueueInfo").textContent =
+          `[${names}]${daysLabel} — کل: ${q.total_found} | در بکاپ: ${q.skipped_in_backup} | ارسال‌شده: ${q.skipped_already_sent} | باقی‌مانده: ${q.ready_count}`;
+        $("resumeArtistQueueBtn").textContent = `ادامه دانلود باقی‌مانده (${q.ready_count})`;
+        $("resumeArtistQueueBtn").classList.toggle("hidden", q.ready_count === 0);
+      } catch {
+        $("savedArtistQueueBox").classList.add("hidden");
+      }
+    }
+
+    $("resumeArtistQueueBtn").addEventListener("click", async () => {
+      try {
+        const lim = $("artistLimitInput").value ? parseInt($("artistLimitInput").value, 10) : null;
+        await api("/api/artists/queue/resume", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ limit: lim }),
+        });
+        showToast("ادامه دانلود صف ذخیره‌شده آرتیست شروع شد.");
+        await refreshStatus();
+      } catch (err) {
+        showToast(err.message, "err");
+      }
+    });
+
+    $("showArtistQueueBtn").addEventListener("click", async () => {
+      await loadArtistQueue();
+      if (lastSavedQueueData && lastSavedQueueData.exists) {
+        renderArtistDiscovery(lastSavedQueueData);
+      }
+    });
+
+    $("deleteArtistQueueBtn").addEventListener("click", async () => {
+      try {
+        await api("/api/artists/queue", { method: "DELETE" });
+        showToast("صف ذخیره‌شده آرتیست حذف شد.", "warn");
+        await loadArtistQueue();
+      } catch (err) {
+        showToast(err.message, "err");
+      }
+    });
+
     async function runArtistAction(artists, recentDays, startImmediately, limit = null) {
       if (!artists.length) {
         showToast("حداقل یک نام آرتیست وارد یا انتخاب کنید.", "err");
@@ -1184,6 +1259,7 @@
           body: JSON.stringify({ artists, recent_days: recentDays, exclude_backup, skip_sent }),
         });
         renderArtistDiscovery(disc);
+        await loadArtistQueue();
         if (startImmediately) {
           if (disc.ready_count === 0) {
             showToast("آهنگ جدیدی (خارج از دیتابیس بکاپ و ارسال‌شده‌ها) پیدا نشد.", "warn");

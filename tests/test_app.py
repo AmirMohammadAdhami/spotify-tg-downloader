@@ -979,3 +979,105 @@ def test_pause_update_cookies_and_config_applies_on_resume(
     assert all(r[1] == "320" and r[2] == "NEW_COOKIE" for r in observed_per_track[1:])
     assert db.get_summary_counts()["failed_total"] == 0
     db.close()
+
+
+def test_saved_artist_queue_persists_and_resumes_after_full_stop(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.setenv("ADMIN_PASSWORD", "secret")
+    cfg = ConfigManager(data_dir=tmp_path / "data", temp_dir=tmp_path / "tmp")
+    cfg.update_settings(
+        telegram_bot_token="123:ABC",
+        main_channel_id="@main",
+        download_workers=1,
+        delay_seconds=0.5,
+    )
+    db = StateDB(cfg.db_path)
+
+    sent_titles: list[str] = []
+    track2_started = threading.Event()
+    allow_track2 = threading.Event()
+    fetch_calls = 0
+
+    def mock_artist_fetcher(artists: list[str], *, recent_days: int | None = None):
+        nonlocal fetch_calls
+        fetch_calls += 1
+        if fetch_calls > 1:
+            raise AssertionError("Should not re-fetch artist API when resuming saved queue!")
+        return ArtistDiscoveryResult(
+            tracks=[
+                _sample_item(1, "deezer:track:1", "Song Alpha", "Fadaei"),
+                _sample_item(2, "deezer:track:2", "Song Beta", "Fadaei"),
+                _sample_item(3, "deezer:track:3", "Song Gamma", "Fadaei"),
+            ],
+            artist_errors=[],
+        )
+
+    def mock_dl(item: TrackItem, *, temp_root: Path, bitrate: str, cookies_path):
+        if item.track_name == "Song Beta" and not allow_track2.is_set():
+            track2_started.set()
+            # Sleep briefly so stop() hits before Song Beta finishes
+            for _ in range(30):
+                if allow_track2.is_set():
+                    break
+                time.sleep(0.05)
+        wd = temp_root / f"sq_{item.row_number}"
+        wd.mkdir(parents=True, exist_ok=True)
+        mp3 = wd / "a.mp3"
+        mp3.write_bytes(b"MP3" * 20)
+        return DownloadedAudio(
+            work_dir=wd,
+            mp3_path=mp3,
+            thumbnail_path=None,
+            file_size_bytes=60,
+            duration_seconds=180,
+            source_url="https://youtube.com/watch?v=1",
+            matched_title=item.track_name,
+        )
+
+    def mock_send(*, bot_token, main_channel_id, large_channel_id, size_threshold_mb, item, audio, stop_event):
+        sent_titles.append(item.track_name)
+        from app.telegram_sender import SendResult
+        return SendResult(target_channel="main", chat_id=main_channel_id, message_id=item.row_number, file_size_bytes=60)
+
+    worker = JobWorker(cfg, db, downloader_fn=mock_dl, sender_fn=mock_send)
+    app = create_app(
+        config_manager=cfg,
+        db=db,
+        worker=worker,
+        artist_fetcher_fn=mock_artist_fetcher,
+    )
+    client = TestClient(app)
+    assert client.post("/api/login", json={"password": "secret"}).status_code == 200
+
+    # Discover and start
+    assert client.post(
+        "/api/artists/start",
+        json={"artists": ["Fadaei"], "exclude_backup": True, "skip_sent": True},
+    ).status_code == 200
+    assert cfg.artist_queue_path.exists()
+
+    # Wait until Song Alpha is sent and Song Beta is downloading, then Stop completely
+    assert track2_started.wait(timeout=5.0)
+    assert client.post("/api/job/stop").status_code == 200
+    allow_track2.set()
+    worker.wait_until_idle(timeout=5.0)
+    assert sent_titles == ["Song Alpha"]
+
+    # Saved queue reports 1 sent, 2 remaining
+    q = client.get("/api/artists/queue").json()
+    assert q["exists"] is True
+    assert q["total_found"] == 3
+    assert q["skipped_already_sent"] == 1
+    assert q["ready_count"] == 2
+
+    # Resume saved queue without calling artist_fetcher_fn again
+    assert client.post("/api/artists/queue/resume", json={}).status_code == 200
+    worker.wait_until_idle(timeout=10.0)
+    assert sent_titles == ["Song Alpha", "Song Beta", "Song Gamma"]
+    assert fetch_calls == 1
+
+    # Delete saved queue
+    assert client.delete("/api/artists/queue").status_code == 200
+    assert client.get("/api/artists/queue").json()["exists"] is False
+    db.close()
