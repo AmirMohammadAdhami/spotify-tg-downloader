@@ -101,12 +101,20 @@ def test_candidate_scoring_avoids_remixes_and_long_mixes():
     entries = [
         {"id": "mix", "title": "Lana Del Rey 1 Hour Chill Mix", "duration": 3600, "channel": "Random"},
         {"id": "slowed", "title": "Blue Jeans (slowed + reverb)", "duration": 210, "channel": "Edits"},
+        {"id": "remix_same_dur", "title": "Lana Del Rey - Blue Jeans (Remix)", "duration": 209, "channel": "Lana Del Rey - Topic"},
+        {"id": "mixed_same_dur", "title": "Blue Jeans Mixed by DJ X", "duration": 209, "channel": "DJ"},
         {"id": "official", "title": "Lana Del Rey - Blue Jeans (Official Audio)", "duration": 209, "channel": "Lana Del Rey - Topic"},
     ]
     best = _pick_best_candidate(entries, item)
     assert best is not None
     assert best["id"] == "official"
     assert _score_candidate(entries[0], item) is None
+    assert _score_candidate(entries[2], item) is None
+    assert _score_candidate(entries[3], item) is None
+
+    # Allowed when the track name itself is a remix
+    remix_item = _sample_item(name="Blue Jeans (Remix)", artist="Lana Del Rey", dur_ms=209000)
+    assert _score_candidate(entries[2], remix_item) is not None
 
 
 def test_prepare_cover_images(tmp_path: Path):

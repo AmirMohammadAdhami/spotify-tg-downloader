@@ -37,13 +37,16 @@ PENALTY_KEYWORDS = (
     "reaction",
     "tutorial",
     "lesson",
-    "remix",
     "live",
     "acoustic",
     "sped up",
-    "mashup",
     "teaser",
     "trailer",
+)
+
+REJECT_TITLE_MIX_RE = re.compile(
+    r"\b(?:mix|mixed|remix|remixed|remixes|megamix|mashup|medley)\b",
+    re.IGNORECASE,
 )
 
 
@@ -114,6 +117,11 @@ def _score_candidate(entry: dict[str, Any], item: TrackItem) -> float | None:
     track_lower = item.track_name.lower()
     album_lower = item.album_name.lower()
     primary_artist_lower = item.primary_artist.lower()
+    expected_context = f"{track_lower} {album_lower}"
+
+    # Hard-reject mix/mixed/remix titles unless the expected track/album itself is one
+    if REJECT_TITLE_MIX_RE.search(title_lower) and not REJECT_TITLE_MIX_RE.search(expected_context):
+        return None
 
     if track_lower and track_lower in title_lower:
         score += 15
@@ -124,7 +132,6 @@ def _score_candidate(entry: dict[str, Any], item: TrackItem) -> float | None:
     if "official audio" in title_lower or "lyrics" in title_lower:
         score += 6
 
-    expected_context = f"{track_lower} {album_lower}"
     for kw in PENALTY_KEYWORDS:
         if kw in title_lower and kw not in expected_context:
             score -= 35
