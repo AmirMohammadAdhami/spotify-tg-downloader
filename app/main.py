@@ -39,6 +39,8 @@ class ConfigUpdateRequest(BaseModel):
     clear_bot_token: bool = False
     telegram_bot_token_2: str | None = None
     clear_bot_token_2: bool = False
+    telegram_bot_token_3: str | None = None
+    clear_bot_token_3: bool = False
     main_channel_id: str | None = None
     large_channel_id: str | None = None
     admin_chat_id: str | None = None
@@ -52,9 +54,9 @@ class ConfigUpdateRequest(BaseModel):
 class TelegramTestRequest(BaseModel):
     telegram_bot_token: str | None = None
     telegram_bot_token_2: str | None = None
+    telegram_bot_token_3: str | None = None
     main_channel_id: str | None = None
     large_channel_id: str | None = None
-    admin_chat_id: str | None = None
     admin_chat_id: str | None = None
 
 
@@ -197,6 +199,7 @@ def create_app(
             cookies_exists=cfg.cookies_path.exists(),
             csv_exists=cfg.csv_path.exists(),
             backup_csv_exists=backup_idx is not None,
+            cookie_slots=cfg.get_cookie_slots_status(),
         )
         data["csv_total_tracks"] = _csv_count()
         data["backup_total_tracks"] = backup_idx.total_tracks if backup_idx else 0
@@ -223,6 +226,8 @@ def create_app(
             clear_bot_token=body.clear_bot_token,
             telegram_bot_token_2=body.telegram_bot_token_2,
             clear_bot_token_2=body.clear_bot_token_2,
+            telegram_bot_token_3=body.telegram_bot_token_3,
+            clear_bot_token_3=body.clear_bot_token_3,
             main_channel_id=body.main_channel_id,
             large_channel_id=body.large_channel_id,
             admin_chat_id=body.admin_chat_id,
@@ -239,6 +244,7 @@ def create_app(
             cookies_exists=cfg.cookies_path.exists(),
             csv_exists=cfg.csv_path.exists(),
             backup_csv_exists=backup_idx is not None,
+            cookie_slots=cfg.get_cookie_slots_status(),
         )
         data["csv_total_tracks"] = _csv_count()
         data["backup_total_tracks"] = backup_idx.total_tracks if backup_idx else 0
@@ -250,7 +256,8 @@ def create_app(
         settings = cfg.get_settings()
         token1 = (body.telegram_bot_token or "").strip() or settings.telegram_bot_token
         token2 = (body.telegram_bot_token_2 or "").strip() or settings.telegram_bot_token_2
-        tokens = [t for t in (token1, token2) if t]
+        token3 = (body.telegram_bot_token_3 or "").strip() or settings.telegram_bot_token_3
+        tokens = [t for t in (token1, token2, token3) if t]
         main_id = (
             body.main_channel_id.strip()
             if body.main_channel_id is not None
@@ -684,7 +691,10 @@ def create_app(
             raise HTTPException(status_code=409, detail=str(exc)) from exc
 
     @app.post("/api/upload-cookies", dependencies=[Depends(require_auth)])
-    async def upload_cookies(file: UploadFile = File(...)) -> dict[str, Any]:
+    async def upload_cookies(
+        file: UploadFile = File(...),
+        slot: int = Query(default=1, ge=1, le=3),
+    ) -> dict[str, Any]:
         content = await file.read()
         text = content.decode("utf-8", errors="replace").strip()
         if not text:
@@ -696,20 +706,34 @@ def create_app(
                 status_code=400,
                 detail="فرمت فایل کوکی معتبر نیست. لطفاً خروجی فرمت Netscape (cookies.txt) آپلود کنید.",
             )
-        tmp_cookies = cfg.data_dir / "cookies.txt.tmp"
+        target_path = cfg.get_cookie_slot_path(slot)
+        tmp_cookies = cfg.data_dir / f"cookies_{slot}.txt.tmp"
         tmp_cookies.write_text(text + "\n", encoding="utf-8")
-        tmp_cookies.replace(cfg.cookies_path)
+        tmp_cookies.replace(target_path)
         cfg.update_settings(cookies_enabled=True)
-        state_db.add_log("INFO", f"فایل cookies.txt آپلود و فعال شد ({len(lines)} ردیف کوکی).")
-        job_worker.notify_settings_changed()
-        return {"cookies_exists": True, "cookies_enabled": True, "cookie_lines": len(lines)}
+        state_db.add_log("INFO", f"فایل کوکی اسلات {slot} آپلود و فعال شد ({len(lines)} ردیف کوکی).")
+        job_worker.notify_settings_changed(reset_expired_cookies=True)
+        slots = cfg.get_cookie_slots_status()
+        return {
+            "slot": slot,
+            "cookies_exists": any(slots),
+            "cookie_slots": slots,
+            "cookies_enabled": True,
+            "cookie_lines": len(lines),
+        }
 
     @app.delete("/api/cookies", dependencies=[Depends(require_auth)])
-    def delete_cookies() -> dict[str, Any]:
-        cfg.cookies_path.unlink(missing_ok=True)
-        state_db.add_log("WARNING", "فایل cookies.txt حذف شد.")
-        job_worker.notify_settings_changed()
-        return {"cookies_exists": False}
+    def delete_cookies(slot: int | None = Query(default=None, ge=1, le=3)) -> dict[str, Any]:
+        if slot is None:
+            for p in cfg.cookie_slot_paths:
+                p.unlink(missing_ok=True)
+            state_db.add_log("WARNING", "همه فایل‌های cookies.txt حذف شدند.")
+        else:
+            cfg.get_cookie_slot_path(slot).unlink(missing_ok=True)
+            state_db.add_log("WARNING", f"فایل کوکی اسلات {slot} حذف شد.")
+        job_worker.notify_settings_changed(reset_expired_cookies=True)
+        slots = cfg.get_cookie_slots_status()
+        return {"cookies_exists": any(slots), "cookie_slots": slots}
 
     @app.get("/api/status", dependencies=[Depends(require_auth)])
     def get_status() -> dict[str, Any]:

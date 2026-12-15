@@ -365,15 +365,34 @@
           </div>
         </div>
 
-        <div class="file-box">
+        <div class="file-box" style="flex-direction: column; align-items: stretch;">
           <div>
-            <div><strong>فایل کوکی یوتیوب (cookies.txt)</strong></div>
-            <div id="cookiesInfo" class="muted">آپلود نشده (برای جلوگیری از بلاک یوتیوب روی سرور توصیه می‌شود)</div>
+            <div><strong>فایل‌های کوکی یوتیوب (تا ۳ کوکی هم‌زمان — سوییچ خودکار در انقضا)</strong></div>
+            <div class="muted" style="margin-bottom: 6px;">از پنجره Incognito اکانت‌های مختلف بگیرید و سریع پنجره را ببندید.</div>
           </div>
-          <div class="btn-row">
-            <input type="file" id="cookiesFileInput" accept=".txt" class="hidden" />
-            <button id="uploadCookiesBtn" class="btn-sm">آپلود cookies.txt</button>
-            <button id="deleteCookiesBtn" class="btn-danger btn-sm hidden">حذف</button>
+          <input type="file" id="cookiesFileInput" accept=".txt" class="hidden" />
+          <div style="display:flex; flex-direction:column; gap:6px;">
+            <div style="display:flex; justify-content:space-between; align-items:center; gap:8px;">
+              <span class="muted">کوکی ۱: <strong id="cookieSlot1State">آپلود نشده</strong></span>
+              <div class="btn-row">
+                <button type="button" class="btn-sm upload-cookie-slot" data-slot="1">آپلود ۱</button>
+                <button type="button" id="delCookie1" class="btn-danger btn-sm hidden delete-cookie-slot" data-slot="1">حذف</button>
+              </div>
+            </div>
+            <div style="display:flex; justify-content:space-between; align-items:center; gap:8px;">
+              <span class="muted">کوکی ۲: <strong id="cookieSlot2State">آپلود نشده</strong></span>
+              <div class="btn-row">
+                <button type="button" class="btn-sm upload-cookie-slot" data-slot="2">آپلود ۲</button>
+                <button type="button" id="delCookie2" class="btn-danger btn-sm hidden delete-cookie-slot" data-slot="2">حذف</button>
+              </div>
+            </div>
+            <div style="display:flex; justify-content:space-between; align-items:center; gap:8px;">
+              <span class="muted">کوکی ۳: <strong id="cookieSlot3State">آپلود نشده</strong></span>
+              <div class="btn-row">
+                <button type="button" class="btn-sm upload-cookie-slot" data-slot="3">آپلود ۳</button>
+                <button type="button" id="delCookie3" class="btn-danger btn-sm hidden delete-cookie-slot" data-slot="3">حذف</button>
+              </div>
+            </div>
           </div>
         </div>
 
@@ -392,10 +411,17 @@
         </div>
         <div class="form-row">
           <div style="display:flex; justify-content:space-between; align-items:center;">
-            <label for="botToken2Input" style="margin-bottom:5px;">Telegram Bot Token 2 (اختیاری — ارسال چرخشی) <span id="token2Status" class="mono muted"></span></label>
+            <label for="botToken2Input" style="margin-bottom:5px;">Telegram Bot Token 2 (اختیاری — ارسال موازی) <span id="token2Status" class="mono muted"></span></label>
             <button id="clearBot2Btn" type="button" class="btn-danger btn-sm hidden" style="padding:2px 8px; font-size:11px; margin-bottom:4px;">حذف ربات ۲</button>
           </div>
           <input id="botToken2Input" type="password" class="ltr" placeholder="اختیاری: توکن ربات دوم (باید ادمین هر دو چنل باشد)" />
+        </div>
+        <div class="form-row">
+          <div style="display:flex; justify-content:space-between; align-items:center;">
+            <label for="botToken3Input" style="margin-bottom:5px;">Telegram Bot Token 3 (اختیاری — ارسال موازی) <span id="token3Status" class="mono muted"></span></label>
+            <button id="clearBot3Btn" type="button" class="btn-danger btn-sm hidden" style="padding:2px 8px; font-size:11px; margin-bottom:4px;">حذف ربات ۳</button>
+          </div>
+          <input id="botToken3Input" type="password" class="ltr" placeholder="اختیاری: توکن ربات سوم (باید ادمین هر دو چنل باشد)" />
         </div>
         <div class="form-grid">
           <div class="form-row">
@@ -413,11 +439,12 @@
         </div>
         <div class="form-grid">
           <div class="form-row">
-            <label for="bitrateSelect">کیفیت MP3</label>
+            <label for="bitrateSelect">فرمت و کیفیت صدا</label>
             <select id="bitrateSelect" class="ltr">
-              <option value="320">320 kbps (پیش‌فرض)</option>
-              <option value="192">192 kbps (متعادل)</option>
-              <option value="128">128 kbps (کم‌حجم)</option>
+              <option value="m4a">M4A مستقیم (بدون تبدیل ffmpeg - فوق‌سریع)</option>
+              <option value="320">MP3 320 kbps</option>
+              <option value="192">MP3 192 kbps</option>
+              <option value="128">MP3 128 kbps</option>
             </select>
           </div>
           <div class="form-row">
@@ -738,10 +765,12 @@
       $("tokenStatus").textContent = cfg.has_bot_token ? `(ذخیره شده: ${cfg.bot_token_masked})` : "(تنظیم نشده)";
       $("token2Status").textContent = cfg.has_bot_token_2 ? `(ذخیره شده: ${cfg.bot_token_2_masked})` : "(تنظیم نشده)";
       $("clearBot2Btn").classList.toggle("hidden", !cfg.has_bot_token_2);
+      $("token3Status").textContent = cfg.has_bot_token_3 ? `(ذخیره شده: ${cfg.bot_token_3_masked})` : "(تنظیم نشده)";
+      $("clearBot3Btn").classList.toggle("hidden", !cfg.has_bot_token_3);
       $("mainChannelInput").value = cfg.main_channel_id || "";
       $("largeChannelInput").value = cfg.large_channel_id || "";
       $("adminChatIdInput").value = cfg.admin_chat_id || "";
-      $("bitrateSelect").value = cfg.audio_bitrate || "320";
+      $("bitrateSelect").value = cfg.audio_bitrate || "m4a";
       $("workersInput").value = cfg.download_workers ?? 3;
       $("delayInput").value = cfg.delay_seconds ?? 3.5;
       $("thresholdInput").value = cfg.size_threshold_mb ?? 20;
@@ -765,13 +794,29 @@
         $("deleteBackupCsvBtn").classList.add("hidden");
       }
 
-      if (cfg.cookies_exists) {
-        $("cookiesInfo").textContent = "فایل cookies.txt روی سرور موجود است.";
-        $("deleteCookiesBtn").classList.remove("hidden");
-      } else {
-        $("cookiesInfo").textContent = "آپلود نشده (ترجیحاً از پنجره Incognito بگیرید و سریع پنجره را ببندید)";
-        $("deleteCookiesBtn").classList.add("hidden");
-      }
+      const slots = cfg.cookie_slots || [cfg.cookies_exists, false, false];
+      window._cookieSlotsExists = slots;
+      renderCookieSlots(slots, []);
+    }
+
+    function renderCookieSlots(slots, expiredList) {
+      const expSet = new Set(expiredList || []);
+      [1, 2, 3].forEach((n) => {
+        const exists = !!slots[n - 1];
+        const el = $(`cookieSlot${n}State`);
+        const delBtn = $(`delCookie${n}`);
+        if (!exists) {
+          el.textContent = "آپلود نشده";
+          el.style.color = "var(--muted)";
+        } else if (expSet.has(n)) {
+          el.textContent = "❌ منقضی شده (نیاز به تعویض)";
+          el.style.color = "var(--danger)";
+        } else {
+          el.textContent = "✅ فعال";
+          el.style.color = "var(--accent)";
+        }
+        delBtn.classList.toggle("hidden", !exists);
+      });
     }
 
     function getFilterPayload() {
@@ -838,6 +883,10 @@
         $("pauseBtn").disabled = j.state !== "running";
         $("resumeBtn").disabled = j.state !== "paused";
         $("stopBtn").disabled = j.state === "idle" || j.state === "stopping";
+
+        if (window._cookieSlotsExists) {
+          renderCookieSlots(window._cookieSlotsExists, j.expired_cookie_slots || []);
+        }
 
         if (lastJobState !== "idle" && j.state === "idle") {
           loadArtistQueue();
@@ -949,15 +998,22 @@
       }
     });
 
-    $("uploadCookiesBtn").addEventListener("click", () => $("cookiesFileInput").click());
+    let pendingCookieSlot = 1;
+    document.querySelectorAll(".upload-cookie-slot").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        pendingCookieSlot = parseInt(btn.getAttribute("data-slot") || "1", 10);
+        $("cookiesFileInput").click();
+      });
+    });
+
     $("cookiesFileInput").addEventListener("change", async (e) => {
       const file = e.target.files[0];
       if (!file) return;
       const fd = new FormData();
       fd.append("file", file);
       try {
-        const res = await api("/api/upload-cookies", { method: "POST", body: fd });
-        showToast(`کوکی یوتیوب آپلود شد (${res.cookie_lines} ردیف).`);
+        const res = await api(`/api/upload-cookies?slot=${pendingCookieSlot}`, { method: "POST", body: fd });
+        showToast(`کوکی اسلات ${pendingCookieSlot} آپلود شد (${res.cookie_lines} ردیف).`);
         await loadConfig();
       } catch (err) {
         showToast(err.message, "err");
@@ -966,14 +1022,17 @@
       }
     });
 
-    $("deleteCookiesBtn").addEventListener("click", async () => {
-      try {
-        await api("/api/cookies", { method: "DELETE" });
-        showToast("فایل کوکی حذف شد.", "warn");
-        await loadConfig();
-      } catch (err) {
-        showToast(err.message, "err");
-      }
+    document.querySelectorAll(".delete-cookie-slot").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        const slot = parseInt(btn.getAttribute("data-slot") || "1", 10);
+        try {
+          await api(`/api/cookies?slot=${slot}`, { method: "DELETE" });
+          showToast(`کوکی اسلات ${slot} حذف شد.`, "warn");
+          await loadConfig();
+        } catch (err) {
+          showToast(err.message, "err");
+        }
+      });
     });
 
     $("saveConfigBtn").addEventListener("click", async () => {
@@ -992,6 +1051,8 @@
         if (tok) payload.telegram_bot_token = tok;
         const tok2 = $("botToken2Input").value.trim();
         if (tok2) payload.telegram_bot_token_2 = tok2;
+        const tok3 = $("botToken3Input").value.trim();
+        if (tok3) payload.telegram_bot_token_3 = tok3;
 
         await api("/api/config", {
           method: "POST",
@@ -1000,6 +1061,7 @@
         });
         $("botTokenInput").value = "";
         $("botToken2Input").value = "";
+        $("botToken3Input").value = "";
         showToast("تنظیمات با موفقیت ذخیره شد.");
         await loadConfig();
       } catch (err) {
@@ -1021,6 +1083,20 @@
       }
     });
 
+    $("clearBot3Btn").addEventListener("click", async () => {
+      try {
+        await api("/api/config", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ clear_bot_token_3: true }),
+        });
+        showToast("توکن ربات سوم حذف شد.", "warn");
+        await loadConfig();
+      } catch (err) {
+        showToast(err.message, "err");
+      }
+    });
+
     $("testTelegramBtn").addEventListener("click", async () => {
       const resBox = $("telegramTestResult");
       resBox.textContent = "در حال تست اتصال به تلگرام...";
@@ -1028,6 +1104,7 @@
         const payload = {
           telegram_bot_token: $("botTokenInput").value.trim() || null,
           telegram_bot_token_2: $("botToken2Input").value.trim() || null,
+          telegram_bot_token_3: $("botToken3Input").value.trim() || null,
           main_channel_id: $("mainChannelInput").value.trim(),
           large_channel_id: $("largeChannelInput").value.trim(),
           admin_chat_id: $("adminChatIdInput").value.trim(),

@@ -1278,3 +1278,205 @@ def test_error_alerts_sent_only_to_admin_pv_via_bot1(
     assert alerts[0][1] == "987654321"
     assert "Broken Track" in alerts[0][2]
     db.close()
+
+
+def test_three_bots_upload_in_parallel_independently(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    from app.telegram_sender import SendResult
+
+    monkeypatch.setenv("ADMIN_PASSWORD", "secret")
+    cfg = ConfigManager(data_dir=tmp_path / "data", temp_dir=tmp_path / "tmp")
+    cfg.update_settings(
+        telegram_bot_token="111:BOT1",
+        telegram_bot_token_2="222:BOT2",
+        telegram_bot_token_3="333:BOT3",
+        main_channel_id="@main",
+        download_workers=3,
+        delay_seconds=0.5,
+    )
+    csv_bytes = (
+        "Track URI,Track Name,Artist Name(s),Album Name,Release Date,Duration (ms),ISRC\n"
+        + "\n".join(
+            f"spotify:track:{i},Track {i},Artist {i},Alb,2024-01-01,180000,IS{i}"
+            for i in range(1, 4)
+        )
+    ).encode("utf-8")
+    cfg.csv_path.write_bytes(csv_bytes)
+    db = StateDB(cfg.db_path)
+
+    send_lock = threading.Lock()
+    active_uploads = 0
+    max_concurrent_uploads = 0
+    bots_used: list[str] = []
+
+    def mock_dl(item: TrackItem, *, temp_root: Path, bitrate: str, cookies_path):
+        wd = temp_root / f"p3_{item.row_number}"
+        wd.mkdir(parents=True, exist_ok=True)
+        m4a = wd / "a.m4a"
+        m4a.write_bytes(b"M4A" * 20)
+        return DownloadedAudio(
+            work_dir=wd,
+            mp3_path=m4a,
+            thumbnail_path=None,
+            file_size_bytes=60,
+            duration_seconds=180,
+            source_url="https://youtube.com/watch?v=1",
+            matched_title=item.track_name,
+            mime_type="audio/mp4",
+            file_ext=".m4a",
+        )
+
+    def mock_send(*, bot_token, main_channel_id, large_channel_id, size_threshold_mb, item, audio, stop_event):
+        nonlocal active_uploads, max_concurrent_uploads
+        with send_lock:
+            active_uploads += 1
+            max_concurrent_uploads = max(max_concurrent_uploads, active_uploads)
+            bots_used.append(bot_token)
+        try:
+            time.sleep(0.25)
+            return SendResult(target_channel="main", chat_id=main_channel_id, message_id=item.row_number, file_size_bytes=60)
+        finally:
+            with send_lock:
+                active_uploads -= 1
+
+    worker = JobWorker(cfg, db, downloader_fn=mock_dl, sender_fn=mock_send)
+    app = create_app(config_manager=cfg, db=db, worker=worker)
+    client = TestClient(app)
+    assert client.post("/api/login", json={"password": "secret"}).status_code == 200
+
+    t0 = time.monotonic()
+    assert client.post("/api/job/start", json={"start_row": 1, "end_row": 3}).status_code == 200
+    worker.wait_until_idle(timeout=10.0)
+    elapsed = time.monotonic() - t0
+
+    # All 3 bots ran simultaneously (max_concurrent_uploads >= 2) and finished well under 1.0s
+    assert sorted(bots_used) == ["111:BOT1", "222:BOT2", "333:BOT3"]
+    assert max_concurrent_uploads >= 2
+    assert elapsed < 1.1
+    assert db.get_summary_counts()["sent_total"] == 3
+    db.close()
+
+
+def test_multi_cookie_pool_auto_failover_without_losing_track(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    from app.telegram_sender import SendResult
+
+    monkeypatch.setenv("ADMIN_PASSWORD", "secret")
+    cfg = ConfigManager(data_dir=tmp_path / "data", temp_dir=tmp_path / "tmp")
+    cfg.update_settings(
+        telegram_bot_token="111:BOT1",
+        main_channel_id="@main",
+        admin_chat_id="987654321",
+        download_workers=1,
+        delay_seconds=0.5,
+    )
+    cfg.get_cookie_slot_path(1).write_text("# Netscape HTTP Cookie File\n.youtube.com\tTRUE\t/\tTRUE\t0\tSID\tCOOKIE_1\n", encoding="utf-8")
+    cfg.get_cookie_slot_path(2).write_text("# Netscape HTTP Cookie File\n.youtube.com\tTRUE\t/\tTRUE\t0\tSID\tCOOKIE_2\n", encoding="utf-8")
+
+    csv_bytes = (
+        "Track URI,Track Name,Artist Name(s),Album Name,Release Date,Duration (ms),ISRC\n"
+        'spotify:track:1,Track 1,Artist 1,Alb,2024-01-01,180000,IS1\n'
+        'spotify:track:2,Track 2,Artist 2,Alb,2024-01-01,180000,IS2\n'
+    ).encode("utf-8")
+    cfg.csv_path.write_bytes(csv_bytes)
+    db = StateDB(cfg.db_path)
+
+    alerts: list[str] = []
+
+    def mock_dl(item: TrackItem, *, temp_root: Path, bitrate: str, cookies_path):
+        txt = cookies_path.read_text(encoding="utf-8") if cookies_path else ""
+        if "COOKIE_1" in txt:
+            raise DownloadError("ERROR: [youtube] xyz: Sign in to confirm you're not a bot.")
+        wd = temp_root / f"mc_{item.row_number}"
+        wd.mkdir(parents=True, exist_ok=True)
+        m4a = wd / "a.m4a"
+        m4a.write_bytes(b"M4A" * 20)
+        return DownloadedAudio(
+            work_dir=wd,
+            mp3_path=m4a,
+            thumbnail_path=None,
+            file_size_bytes=60,
+            duration_seconds=180,
+            source_url="https://youtube.com/watch?v=1",
+            matched_title=item.track_name,
+            mime_type="audio/mp4",
+            file_ext=".m4a",
+        )
+
+    def mock_send(*, bot_token, main_channel_id, large_channel_id, size_threshold_mb, item, audio, stop_event):
+        return SendResult(target_channel="main", chat_id=main_channel_id, message_id=item.row_number, file_size_bytes=60)
+
+    def mock_alert(bot_token: str, chat_id: str, text: str):
+        alerts.append(text)
+        return True, "ok"
+
+    worker = JobWorker(cfg, db, downloader_fn=mock_dl, sender_fn=mock_send, alert_fn=mock_alert)
+    app = create_app(config_manager=cfg, db=db, worker=worker)
+    client = TestClient(app)
+    assert client.post("/api/login", json={"password": "secret"}).status_code == 200
+
+    assert client.post("/api/job/start", json={"start_row": 1, "end_row": 2}).status_code == 200
+    worker.wait_until_idle(timeout=10.0)
+
+    # Both tracks succeeded by failing over from COOKIE_1 -> COOKIE_2, and admin was notified
+    assert db.get_summary_counts()["sent_total"] == 2
+    assert db.get_summary_counts()["failed_total"] == 0
+    assert any("کوکی" in a for a in alerts)
+    assert worker.get_expired_cookie_slots() == [1]
+    db.close()
+
+
+def test_direct_m4a_skips_thumbnail_download_when_cover_fetched(tmp_path: Path):
+    from app.downloader import download_and_prepare_track
+
+    observed_opts: list[dict] = []
+
+    class FakeYDL:
+        def __init__(self, opts):
+            observed_opts.append(dict(opts))
+            self._outtmpl = opts.get("outtmpl", "")
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def extract_info(self, q, download=False):
+            return {"entries": [{"id": "vid1", "title": "Song", "duration": 240, "channel": "Artist - Topic"}]}
+
+        def download(self, urls):
+            out = Path(self._outtmpl.replace("%(ext)s", "m4a"))
+            out.write_bytes(b"\x00\x00\x00\x18ftypM4A ")
+
+    item = TrackItem(
+        row_number=1,
+        track_uri="deezer:track:1",
+        track_id="",
+        track_name="Test Song",
+        artist_names="Test Artist",
+        album_name="Test Album",
+        release_date="2026-01-01",
+        duration_ms=240000,
+        isrc="",
+        raw_row={},
+        cover_url="https://example.com/cover.jpg",
+    )
+
+    with (
+        patch("app.downloader.yt_dlp.YoutubeDL", FakeYDL),
+        patch("app.downloader._fetch_cover_from_url", return_value=True),
+        patch("app.downloader._prepare_cover_images", return_value=(None, None)),
+        patch("app.downloader._tag_m4a", return_value=240),
+    ):
+        res = download_and_prepare_track(item, temp_root=tmp_path, bitrate="m4a")
+        try:
+            assert res.file_ext == ".m4a"
+            assert res.mime_type == "audio/mp4"
+            dl_opts = observed_opts[1]
+            assert dl_opts["writethumbnail"] is False
+            assert "postprocessors" not in dl_opts
+        finally:
+            res.cleanup()

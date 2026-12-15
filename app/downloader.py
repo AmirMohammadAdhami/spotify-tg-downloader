@@ -16,6 +16,7 @@ import httpx
 import yt_dlp
 from mutagen.id3 import APIC, ID3, TALB, TDRC, TIT2, TPE1, TSRC, error as ID3Error
 from mutagen.mp3 import MP3
+from mutagen.mp4 import MP4, MP4Cover
 from PIL import Image
 
 from app.csv_parser import TrackItem
@@ -56,7 +57,7 @@ class DownloadError(Exception):
 
 @dataclass
 class DownloadedAudio:
-    """Prepared MP3 audio and optional Telegram thumbnail stored in a per-track temp dir."""
+    """Prepared audio (M4A or MP3) and optional Telegram thumbnail stored in a per-track temp dir."""
 
     work_dir: Path
     mp3_path: Path
@@ -65,6 +66,8 @@ class DownloadedAudio:
     duration_seconds: int
     source_url: str
     matched_title: str
+    mime_type: str = "audio/mpeg"
+    file_ext: str = ".mp3"
 
     def cleanup(self) -> None:
         shutil.rmtree(self.work_dir, ignore_errors=True)
@@ -166,11 +169,11 @@ def _search_youtube(item: TrackItem, cookies_path: Path | None) -> dict[str, Any
     """Search YouTube via yt-dlp without downloading and pick best candidate."""
     artists_clean = _clean_query_text(item.artist_names)
     primary_artist = item.primary_artist
-    queries = [f"ytsearch5:{artists_clean} - {item.track_name}"]
+    queries = [f"ytsearch3:{artists_clean} - {item.track_name}"]
 
     fallback_name = _strip_parentheticals(item.track_name)
     if primary_artist and fallback_name:
-        q2 = f"ytsearch5:{primary_artist} {fallback_name} audio"
+        q2 = f"ytsearch3:{primary_artist} {fallback_name} audio"
         if q2 not in queries:
             queries.append(q2)
 
@@ -182,7 +185,7 @@ def _search_youtube(item: TrackItem, cookies_path: Path | None) -> dict[str, Any
             "skip_download": True,
             "noplaylist": True,
             "socket_timeout": 25,
-            "sleep_requests": 0.5,
+            "sleep_requests": 0.25,
         }
     )
     if cookies_path and cookies_path.exists():
@@ -326,6 +329,47 @@ def _tag_mp3(mp3_path: Path, item: TrackItem, cover_jpg: Path | None) -> int:
     return max(item.duration_seconds, round(info_len))
 
 
+def _tag_m4a(m4a_path: Path, item: TrackItem, cover_jpg: Path | None) -> int:
+    """Apply MP4/iTunes metadata tags and embedded cover art to M4A file."""
+    audio = MP4(str(m4a_path))
+    if audio.tags is None:
+        audio.add_tags()
+    assert audio.tags is not None
+
+    audio.tags["\xa9nam"] = [item.track_name]
+    audio.tags["\xa9ART"] = [item.artists_display]
+    if item.album_name:
+        audio.tags["\xa9alb"] = [item.album_name]
+    if item.release_date:
+        audio.tags["\xa9day"] = [item.release_date[:10]]
+    if cover_jpg and cover_jpg.exists():
+        audio.tags["covr"] = [MP4Cover(cover_jpg.read_bytes(), imageformat=MP4Cover.FORMAT_JPEG)]
+
+    audio.save()
+    info_len = getattr(audio.info, "length", 0) or 0
+    return max(item.duration_seconds, round(info_len))
+
+
+def _transcode_to_m4a(src: Path, dst: Path, bitrate_kbps: int = 192) -> None:
+    cmd = [
+        "ffmpeg",
+        "-y",
+        "-i",
+        str(src),
+        "-vn",
+        "-codec:a",
+        "aac",
+        "-b:a",
+        f"{bitrate_kbps}k",
+        "-movflags",
+        "+faststart",
+        str(dst),
+    ]
+    res = subprocess.run(cmd, capture_output=True, text=True, timeout=300)
+    if res.returncode != 0 or not dst.exists():
+        raise DownloadError(f"ffmpeg m4a convert failed: {res.stderr[-300:]}")
+
+
 def _reencode_mp3(src: Path, dst: Path, bitrate_kbps: int) -> None:
     cmd = [
         "ffmpeg",
@@ -348,12 +392,13 @@ def download_and_prepare_track(
     item: TrackItem,
     *,
     temp_root: Path,
-    bitrate: str = "320",
+    bitrate: str = "m4a",
     cookies_path: Path | None = None,
 ) -> DownloadedAudio:
-    """Search, download, convert to MP3, tag, and prepare a track for Telegram upload."""
+    """Search, download (direct M4A or converted MP3), tag, and prepare a track for Telegram upload."""
     work_dir = temp_root / f"trk_{item.row_number}_{uuid.uuid4().hex[:8]}"
     work_dir.mkdir(parents=True, exist_ok=True)
+    is_m4a_mode = str(bitrate).strip().lower() == "m4a"
 
     try:
         # Copy cookies per step so yt-dlp's save_cookies() never mutates or truncates the master cookies.txt
@@ -364,6 +409,15 @@ def download_and_prepare_track(
             dl_cookies = work_dir / "cookies_dl.txt"
             shutil.copy2(cookies_path, search_cookies)
             shutil.copy2(cookies_path, dl_cookies)
+
+        # Cover-first optimization: if official cover is available, skip downloading YouTube thumbnail
+        raw_cover: Path | None = None
+        direct_cover_raw = work_dir / "direct_cover_raw"
+        spotify_cover_raw = work_dir / "spotify_cover_raw"
+        if item.cover_url and _fetch_cover_from_url(item.cover_url, direct_cover_raw):
+            raw_cover = direct_cover_raw
+        elif _fetch_spotify_cover(item.track_id, spotify_cover_raw):
+            raw_cover = spotify_cover_raw
 
         candidate = _search_youtube(item, search_cookies)
         video_id = candidate.get("id") or ""
@@ -380,30 +434,85 @@ def download_and_prepare_track(
 
         ydl_opts: dict[str, Any] = _apply_pot_provider_opts(
             {
-                "format": "bestaudio/best",
+                "format": "bestaudio[ext=m4a]/bestaudio/best" if is_m4a_mode else "bestaudio/best",
                 "outtmpl": str(work_dir / f"{stem}.%(ext)s"),
                 "noplaylist": True,
-                "writethumbnail": True,
+                "writethumbnail": raw_cover is None,
                 "quiet": True,
                 "no_warnings": True,
                 "retries": 3,
                 "fragment_retries": 3,
                 "socket_timeout": 30,
-                "sleep_requests": 0.5,
-                "postprocessors": [
-                    {
-                        "key": "FFmpegExtractAudio",
-                        "preferredcodec": "mp3",
-                        "preferredquality": str(bitrate),
-                    }
-                ],
+                "sleep_requests": 0.25,
             }
         )
+        if not is_m4a_mode:
+            ydl_opts["postprocessors"] = [
+                {
+                    "key": "FFmpegExtractAudio",
+                    "preferredcodec": "mp3",
+                    "preferredquality": str(bitrate),
+                }
+            ]
         if dl_cookies and dl_cookies.exists():
             ydl_opts["cookiefile"] = str(dl_cookies)
 
         with yt_dlp.YoutubeDL(ydl_opts) as ydl:
             ydl.download([video_url])
+
+        if raw_cover is None:
+            for ext in ("jpg", "jpeg", "png", "webp"):
+                found = list(work_dir.glob(f"*.{ext}"))
+                if found:
+                    raw_cover = found[0]
+                    break
+
+        cover_jpg, tg_thumb_jpg = _prepare_cover_images(raw_cover, work_dir)
+
+        if is_m4a_mode:
+            audio_path = work_dir / f"{stem}.m4a"
+            if not audio_path.exists():
+                non_m4a = [
+                    p
+                    for p in work_dir.glob(f"{stem}.*")
+                    if p.suffix.lower() not in (".jpg", ".jpeg", ".png", ".webp", ".txt", ".part")
+                ]
+                if not non_m4a:
+                    raise DownloadError("Audio download failed (output file missing).")
+                if non_m4a[0].suffix.lower() == ".m4a":
+                    audio_path = non_m4a[0]
+                else:
+                    _transcode_to_m4a(non_m4a[0], audio_path, 192)
+                    non_m4a[0].unlink(missing_ok=True)
+
+            duration_sec = _tag_m4a(audio_path, item, cover_jpg)
+            size_bytes = audio_path.stat().st_size
+            for fallback_br in (128, 96):
+                if size_bytes <= TELEGRAM_MAX_BYTES:
+                    break
+                reenc_path = work_dir / f"audio_{fallback_br}k.m4a"
+                _transcode_to_m4a(audio_path, reenc_path, fallback_br)
+                duration_sec = _tag_m4a(reenc_path, item, cover_jpg)
+                audio_path.unlink(missing_ok=True)
+                reenc_path.replace(audio_path)
+                size_bytes = audio_path.stat().st_size
+
+            if size_bytes > TELEGRAM_MAX_BYTES:
+                raise DownloadError(
+                    f"Prepared M4A is {size_bytes / (1024 * 1024):.1f} MB, exceeding Telegram Bot API limit."
+                )
+
+            return DownloadedAudio(
+                work_dir=work_dir,
+                mp3_path=audio_path,
+                thumbnail_path=tg_thumb_jpg,
+                file_size_bytes=size_bytes,
+                duration_seconds=duration_sec,
+                source_url=video_url,
+                matched_title=matched_title,
+                mime_type="audio/mp4",
+                file_ext=".m4a",
+            )
 
         mp3_path = work_dir / f"{stem}.mp3"
         if not mp3_path.exists():
@@ -412,26 +521,8 @@ def download_and_prepare_track(
                 raise DownloadError("MP3 conversion failed (output file missing).")
             mp3_path = mp3_candidates[0]
 
-        # Cover art: prefer direct cover_url, then Spotify oEmbed, then yt-dlp thumbnail
-        raw_cover: Path | None = None
-        direct_cover_raw = work_dir / "direct_cover_raw"
-        spotify_cover_raw = work_dir / "spotify_cover_raw"
-        if item.cover_url and _fetch_cover_from_url(item.cover_url, direct_cover_raw):
-            raw_cover = direct_cover_raw
-        elif _fetch_spotify_cover(item.track_id, spotify_cover_raw):
-            raw_cover = spotify_cover_raw
-        else:
-            for ext in ("jpg", "jpeg", "png", "webp"):
-                found = list(work_dir.glob(f"*.{ext}"))
-                if found:
-                    raw_cover = found[0]
-                    break
-
-        cover_jpg, tg_thumb_jpg = _prepare_cover_images(raw_cover, work_dir)
         duration_sec = _tag_mp3(mp3_path, item, cover_jpg)
-
         size_bytes = mp3_path.stat().st_size
-        # If file exceeds Telegram Bot API 50MB cap, gracefully downsample so it fits
         for fallback_br in (192, 128, 96):
             if size_bytes <= TELEGRAM_MAX_BYTES:
                 break
@@ -457,6 +548,8 @@ def download_and_prepare_track(
             duration_seconds=duration_sec,
             source_url=video_url,
             matched_title=matched_title,
+            mime_type="audio/mpeg",
+            file_ext=".mp3",
         )
     except Exception:
         shutil.rmtree(work_dir, ignore_errors=True)

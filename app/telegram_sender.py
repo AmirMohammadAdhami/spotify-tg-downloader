@@ -68,11 +68,12 @@ def _is_config_error(status_code: int, description: str) -> bool:
     return any(p in desc for p in config_phrases)
 
 
-def _safe_filename(item: TrackItem) -> str:
+def _safe_filename(item: TrackItem, ext: str = ".mp3") -> str:
     raw = f"{item.artists_display} - {item.track_name}".strip()
     cleaned = "".join(ch if ch not in '\\/:*?"<>|' else "_" for ch in raw)
     cleaned = " ".join(cleaned.split())
-    return (cleaned[:120] or f"track_{item.row_number}") + ".mp3"
+    ext_clean = ext if ext.startswith(".") else f".{ext}"
+    return (cleaned[:120] or f"track_{item.row_number}") + ext_clean
 
 
 def send_audio_to_telegram(
@@ -109,7 +110,9 @@ def send_audio_to_telegram(
         target_label = "main"
 
     url = f"https://api.telegram.org/bot{token}/sendAudio"
-    upload_name = _safe_filename(item)
+    file_ext = getattr(audio, "file_ext", ".mp3") or ".mp3"
+    mime_type = getattr(audio, "mime_type", "audio/mpeg") or "audio/mpeg"
+    upload_name = _safe_filename(item, ext=file_ext)
 
     timeout = httpx.Timeout(connect=15.0, write=180.0, read=180.0, pool=15.0)
     max_attempts = 5
@@ -129,7 +132,7 @@ def send_audio_to_telegram(
             with httpx.Client(timeout=timeout) as client:
                 with audio.mp3_path.open("rb") as af:
                     files: dict[str, Any] = {
-                        "audio": (upload_name, af, "audio/mpeg"),
+                        "audio": (upload_name, af, mime_type),
                     }
                     thumb_handle = None
                     try:

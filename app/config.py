@@ -30,10 +30,11 @@ class AppSettings:
 
     telegram_bot_token: str = ""
     telegram_bot_token_2: str = ""
+    telegram_bot_token_3: str = ""
     main_channel_id: str = ""
     large_channel_id: str = ""
     admin_chat_id: str = ""
-    audio_bitrate: str = "320"
+    audio_bitrate: str = "m4a"
     delay_seconds: float = 3.5
     size_threshold_mb: float = 20.0
     download_workers: int = 3
@@ -42,9 +43,9 @@ class AppSettings:
     backup_csv_filename: str = ""
 
     def get_bot_tokens(self) -> list[str]:
-        """Return deduplicated list of configured non-empty bot tokens."""
+        """Return deduplicated list of configured non-empty bot tokens (up to 3)."""
         tokens: list[str] = []
-        for raw in (self.telegram_bot_token, self.telegram_bot_token_2):
+        for raw in (self.telegram_bot_token, self.telegram_bot_token_2, self.telegram_bot_token_3):
             tok = raw.strip()
             if tok and tok not in tokens:
                 tokens.append(tok)
@@ -55,16 +56,21 @@ class AppSettings:
         cookies_exists: bool,
         csv_exists: bool,
         backup_csv_exists: bool = False,
+        cookie_slots: list[bool] | None = None,
     ) -> dict:
         """Return settings safe to expose to the frontend UI."""
         tok1 = self.telegram_bot_token.strip()
         tok2 = self.telegram_bot_token_2.strip()
+        tok3 = self.telegram_bot_token_3.strip()
+        slots = cookie_slots if cookie_slots is not None else [cookies_exists, False, False]
 
         return {
             "has_bot_token": bool(tok1),
             "bot_token_masked": _mask_token(tok1),
             "has_bot_token_2": bool(tok2),
             "bot_token_2_masked": _mask_token(tok2),
+            "has_bot_token_3": bool(tok3),
+            "bot_token_3_masked": _mask_token(tok3),
             "bot_count": len(self.get_bot_tokens()),
             "main_channel_id": self.main_channel_id,
             "large_channel_id": self.large_channel_id,
@@ -74,7 +80,8 @@ class AppSettings:
             "size_threshold_mb": self.size_threshold_mb,
             "download_workers": self.download_workers,
             "cookies_enabled": self.cookies_enabled,
-            "cookies_exists": cookies_exists,
+            "cookies_exists": any(slots),
+            "cookie_slots": slots,
             "csv_filename": self.csv_filename,
             "csv_exists": csv_exists,
             "backup_csv_filename": self.backup_csv_filename,
@@ -85,7 +92,7 @@ class AppSettings:
 class ConfigManager:
     """Thread-safe configuration loader/saver backed by JSON and env defaults."""
 
-    VALID_BITRATES = {"128", "192", "320"}
+    VALID_BITRATES = {"m4a", "128", "192", "320"}
 
     def __init__(self, data_dir: Path | None = None, temp_dir: Path | None = None) -> None:
         self.data_dir = (data_dir or DEFAULT_DATA_DIR).resolve()
@@ -99,15 +106,20 @@ class ConfigManager:
         self.backup_csv_path = self.data_dir / "backup.csv"
         self.artist_queue_path = self.data_dir / "artist_queue.json"
         self.cookies_path = self.data_dir / "cookies.txt"
+        self.cookie_slot_paths = [
+            self.cookies_path,
+            self.data_dir / "cookies_2.txt",
+            self.data_dir / "cookies_3.txt",
+        ]
         self.secret_path = self.data_dir / ".session_secret"
 
         self._lock = threading.Lock()
         self._settings = self._load()
 
     def _env_defaults(self) -> AppSettings:
-        bitrate = os.environ.get("AUDIO_BITRATE", "320").strip()
+        bitrate = os.environ.get("AUDIO_BITRATE", "m4a").strip().lower()
         if bitrate not in self.VALID_BITRATES:
-            bitrate = "320"
+            bitrate = "m4a"
         try:
             delay = float(os.environ.get("DELAY_SECONDS", "3.5"))
         except ValueError:
@@ -124,6 +136,7 @@ class ConfigManager:
         return AppSettings(
             telegram_bot_token=os.environ.get("TELEGRAM_BOT_TOKEN", "").strip(),
             telegram_bot_token_2=os.environ.get("TELEGRAM_BOT_TOKEN_2", "").strip(),
+            telegram_bot_token_3=os.environ.get("TELEGRAM_BOT_TOKEN_3", "").strip(),
             main_channel_id=os.environ.get("MAIN_CHANNEL_ID", "").strip(),
             large_channel_id=os.environ.get("LARGE_CHANNEL_ID", "").strip(),
             admin_chat_id=os.environ.get("ADMIN_CHAT_ID", "").strip(),
@@ -171,6 +184,9 @@ class ConfigManager:
             telegram_bot_token_2=str(
                 raw.get("telegram_bot_token_2") or defaults.telegram_bot_token_2
             ).strip(),
+            telegram_bot_token_3=str(
+                raw.get("telegram_bot_token_3") or defaults.telegram_bot_token_3
+            ).strip(),
             main_channel_id=str(
                 raw.get("main_channel_id") if raw.get("main_channel_id") is not None else defaults.main_channel_id
             ).strip(),
@@ -208,6 +224,12 @@ class ConfigManager:
                     current["telegram_bot_token_2"] = token2
             if updates.get("clear_bot_token_2"):
                 current["telegram_bot_token_2"] = ""
+            if "telegram_bot_token_3" in updates:
+                token3 = str(updates["telegram_bot_token_3"] or "").strip()
+                if token3:
+                    current["telegram_bot_token_3"] = token3
+            if updates.get("clear_bot_token_3"):
+                current["telegram_bot_token_3"] = ""
             if "main_channel_id" in updates and updates["main_channel_id"] is not None:
                 current["main_channel_id"] = str(updates["main_channel_id"]).strip()
             if "large_channel_id" in updates and updates["large_channel_id"] is not None:
@@ -266,8 +288,19 @@ class ConfigManager:
         self.secret_path.write_text(generated, encoding="utf-8")
         return generated
 
-    def active_cookies_path(self) -> Path | None:
+    def get_cookie_slot_path(self, slot: int) -> Path:
+        idx = max(1, min(3, slot)) - 1
+        return self.cookie_slot_paths[idx]
+
+    def get_cookie_slots_status(self) -> list[bool]:
+        return [p.exists() for p in self.cookie_slot_paths]
+
+    def active_cookies_paths(self) -> list[Path]:
         settings = self.get_settings()
-        if settings.cookies_enabled and self.cookies_path.exists():
-            return self.cookies_path
-        return None
+        if not settings.cookies_enabled:
+            return []
+        return [p for p in self.cookie_slot_paths if p.exists()]
+
+    def active_cookies_path(self) -> Path | None:
+        paths = self.active_cookies_paths()
+        return paths[0] if paths else None

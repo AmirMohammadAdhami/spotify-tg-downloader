@@ -1,4 +1,4 @@
-"""Background download & Telegram upload job manager with parallel download pool."""
+"""Background download & parallel multi-bot Telegram upload job manager."""
 
 from __future__ import annotations
 
@@ -6,6 +6,7 @@ import threading
 import time
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait as futures_wait
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Callable
 
 from app.backup_matcher import parse_backup_csv_file
@@ -42,7 +43,7 @@ AlertFn = Callable[[str, str, str], object]
 
 
 class JobWorker:
-    """Coordinates parallel track downloads with ordered, rate-limited Telegram uploads."""
+    """Coordinates parallel track downloads, multi-cookie failover, and parallel per-bot uploads."""
 
     def __init__(
         self,
@@ -60,6 +61,9 @@ class JobWorker:
         self._alert_fn = alert_fn
 
         self._lock = threading.Lock()
+        self._cookie_lock = threading.Lock()
+        self._bot_state_lock = threading.Lock()
+
         self._thread: threading.Thread | None = None
         self._stop_event = threading.Event()
         self._pause_event = threading.Event()
@@ -81,13 +85,32 @@ class JobWorker:
         self._pause_started_at: float | None = None
         self._settings_epoch = 0
 
-    def notify_settings_changed(self) -> None:
+        self._cookie_rr_idx = 0
+        self._expired_cookies: set[str] = set()
+
+        self._bot_locks: dict[str, threading.Lock] = {}
+        self._bot_last_sent: dict[str, float] = {}
+        self._bot_cooldowns: dict[str, float] = {}
+
+    def notify_settings_changed(self, *, reset_expired_cookies: bool = False) -> None:
         """Signal active/paused worker to discard stale pre-fetched downloads and reload settings."""
         with self._lock:
             self._settings_epoch += 1
             active = self._state in ("running", "paused")
+        if reset_expired_cookies:
+            with self._cookie_lock:
+                self._expired_cookies.clear()
         if active:
             self._log("INFO", "تغییرات جدید تنظیمات/کوکی ثبت شد و روی آهنگ‌های بعدی اعمال می‌شود.")
+
+    def get_expired_cookie_slots(self) -> list[int]:
+        """Return 1-based slot numbers currently marked expired."""
+        expired_names: list[int] = []
+        with self._cookie_lock:
+            for idx, p in enumerate(self.config.cookie_slot_paths, start=1):
+                if str(p) in self._expired_cookies:
+                    expired_names.append(idx)
+        return expired_names
 
     def _log(self, level: str, message: str) -> None:
         self.db.add_log(level, message)
@@ -168,6 +191,10 @@ class JobWorker:
 
             self._stop_event.clear()
             self._pause_event.clear()
+            with self._cookie_lock:
+                self._expired_cookies.clear()
+                self._cookie_rr_idx = 0
+
             self._state = "running"
             self._mode = options.mode
             self._total_selected = len(tracks)
@@ -190,10 +217,12 @@ class JobWorker:
             self._thread.start()
 
         workers = settings.download_workers
+        bots_cnt = len(settings.get_bot_tokens())
+        cookies_cnt = len(self.config.active_cookies_paths())
         self._log(
             "INFO",
-            f"شروع پردازش ({options.mode}) با {workers} ورکر دانلود هم‌زمان: "
-            f"{len(tracks)} آهنگ در صف ارسال (رد شده قبلی: {skipped_count}).",
+            f"شروع پردازش ({options.mode}) | {workers} ورکر دانلود | {bots_cnt} ربات ارسال | {cookies_cnt} کوکی فعال: "
+            f"{len(tracks)} آهنگ در صف (رد شده قبلی: {skipped_count}).",
         )
         return self.get_status()
 
@@ -242,65 +271,259 @@ class JobWorker:
             time.sleep(0.25)
         return not self._stop_event.is_set()
 
+    def _pick_next_cookie(self) -> tuple[int | None, Path | None]:
+        """Pick next non-expired cookie file in Round-Robin; returns (1-based slot, Path) or (None, None)."""
+        available = self.config.active_cookies_paths()
+        if not available:
+            return None, None
+        with self._cookie_lock:
+            healthy = [p for p in available if str(p) not in self._expired_cookies]
+            if not healthy:
+                return None, None
+            chosen = healthy[self._cookie_rr_idx % len(healthy)]
+            self._cookie_rr_idx = (self._cookie_rr_idx + 1) % len(healthy)
+            try:
+                slot = self.config.cookie_slot_paths.index(chosen) + 1
+            except ValueError:
+                slot = 1
+            return slot, chosen
+
+    def _mark_cookie_expired(self, cookie_path: Path, slot: int | None) -> bool:
+        """Mark cookie expired. Returns True if at least one other healthy cookie remains."""
+        with self._cookie_lock:
+            self._expired_cookies.add(str(cookie_path))
+            available = self.config.active_cookies_paths()
+            remaining = [p for p in available if str(p) not in self._expired_cookies]
+        slot_txt = f"شماره {slot}" if slot else ""
+        if remaining:
+            self._log(
+                "WARNING",
+                f"کوکی {slot_txt} منقضی/محدود شد؛ سوییچ خودکار به کوکی بعدی ({len(remaining)} کوکی سالم باقی‌مانده).",
+            )
+            self._send_admin_alert(
+                f"⚠️ کوکی {slot_txt} منقضی شد؛ برنامه خودکار با کوکی بعدی ادامه می‌دهد ({len(remaining)} کوکی باقی‌مانده)."
+            )
+            return True
+        return False
+
     def _download_worker_task(self, item: TrackItem) -> DownloadedAudio:
-        """Executed inside the download ThreadPoolExecutor for a single unique TrackItem."""
+        """Download a single TrackItem with automatic failover across active cookies."""
         if self._stop_event.is_set():
             raise DownloadError("Stopped by user.")
 
         settings = self.config.get_settings()
-        cookies_path = self.config.active_cookies_path()
-        audio = self._downloader_fn(
-            item,
-            temp_root=self.config.temp_dir,
-            bitrate=settings.audio_bitrate,
-            cookies_path=cookies_path,
-        )
-        if self._stop_event.is_set():
+        available_cookies = self.config.active_cookies_paths()
+
+        if not available_cookies:
+            audio = self._downloader_fn(
+                item,
+                temp_root=self.config.temp_dir,
+                bitrate=settings.audio_bitrate,
+                cookies_path=None,
+            )
+            if self._stop_event.is_set():
+                audio.cleanup()
+                raise DownloadError("Stopped by user.")
+            return audio
+
+        # Try up to len(available_cookies) times if a cookie expires mid-run
+        max_cookie_tries = max(1, len(available_cookies))
+        for _ in range(max_cookie_tries):
+            if self._stop_event.is_set():
+                raise DownloadError("Stopped by user.")
+            slot, cookie_path = self._pick_next_cookie()
+            if cookie_path is None:
+                raise DownloadError("Sign in to confirm you're not a bot (همه کوکی‌ها منقضی شدند).")
+            try:
+                audio = self._downloader_fn(
+                    item,
+                    temp_root=self.config.temp_dir,
+                    bitrate=settings.audio_bitrate,
+                    cookies_path=cookie_path,
+                )
+                if self._stop_event.is_set():
+                    audio.cleanup()
+                    raise DownloadError("Stopped by user.")
+                return audio
+            except DownloadError as exc:
+                low = str(exc).lower()
+                if "sign in to confirm" in low or "not a bot" in low:
+                    has_more = self._mark_cookie_expired(cookie_path, slot)
+                    if has_more:
+                        continue
+                raise
+
+        raise DownloadError("Sign in to confirm you're not a bot (همه کوکی‌ها منقضی شدند).")
+
+    def _get_bot_lock(self, token: str) -> threading.Lock:
+        with self._bot_state_lock:
+            lk = self._bot_locks.get(token)
+            if lk is None:
+                lk = threading.Lock()
+                self._bot_locks[token] = lk
+            return lk
+
+    def _upload_worker_task(
+        self,
+        item: TrackItem,
+        audio: DownloadedAudio,
+        preferred_bot_idx: int,
+    ) -> tuple[str, int, str]:
+        """Upload one track using an independent per-bot lock & per-bot rate limit."""
+        try:
+            if self._stop_event.is_set():
+                raise TelegramSendError("Stopped by user.")
+
+            settings = self.config.get_settings()
+            tokens = settings.get_bot_tokens()
+            if not tokens:
+                raise TelegramConfigError("هیچ Telegram Bot Token تنظیم نشده است.")
+
+            if len(tokens) == 1:
+                tok = tokens[0]
+                bot_lock = self._get_bot_lock(tok)
+                with bot_lock:
+                    with self._bot_state_lock:
+                        last_t = self._bot_last_sent.get(tok)
+                    if last_t is not None:
+                        wait_s = settings.delay_seconds - (time.monotonic() - last_t)
+                        if wait_s > 0:
+                            if not _sleep_interruptible(wait_s, self._stop_event):
+                                raise TelegramSendError("Stopped by user.")
+                    res = self._sender_fn(
+                        bot_token=tok,
+                        main_channel_id=settings.main_channel_id,
+                        large_channel_id=settings.large_channel_id,
+                        size_threshold_mb=settings.size_threshold_mb,
+                        item=item,
+                        audio=audio,
+                        stop_event=self._stop_event,
+                    )
+                    with self._bot_state_lock:
+                        self._bot_last_sent[tok] = time.monotonic()
+                return res.target_channel, res.file_size_bytes, ""
+
+            # Multi-bot parallel upload: each bot enforces delay_seconds only for itself
+            last_fw_err: TelegramFloodWaitError | None = None
+            for _round in range(2):
+                now = time.monotonic()
+                ordered_indices = [
+                    (preferred_bot_idx + off) % len(tokens) for off in range(len(tokens))
+                ]
+                with self._bot_state_lock:
+                    ready_indices = [
+                        i
+                        for i in ordered_indices
+                        if self._bot_cooldowns.get(tokens[i], 0.0) <= now
+                    ]
+                    if not ready_indices:
+                        earliest_idx = min(
+                            ordered_indices,
+                            key=lambda i: self._bot_cooldowns.get(tokens[i], 0.0),
+                        )
+                        wait_cd = max(
+                            0.0, self._bot_cooldowns.get(tokens[earliest_idx], 0.0) - now
+                        )
+                    else:
+                        earliest_idx = ready_indices[0]
+                        wait_cd = 0.0
+
+                if not ready_indices and wait_cd > 0:
+                    if not _sleep_interruptible(wait_cd, self._stop_event):
+                        raise TelegramSendError("Stopped by user.")
+                    ready_indices = [earliest_idx]
+
+                for chosen_i in ready_indices:
+                    tok = tokens[chosen_i]
+                    bot_lock = self._get_bot_lock(tok)
+                    with bot_lock:
+                        with self._bot_state_lock:
+                            last_t = self._bot_last_sent.get(tok)
+                        if last_t is not None:
+                            wait_s = settings.delay_seconds - (time.monotonic() - last_t)
+                            if wait_s > 0:
+                                if not _sleep_interruptible(wait_s, self._stop_event):
+                                    raise TelegramSendError("Stopped by user.")
+
+                        kwargs = {
+                            "bot_token": tok,
+                            "main_channel_id": settings.main_channel_id,
+                            "large_channel_id": settings.large_channel_id,
+                            "size_threshold_mb": settings.size_threshold_mb,
+                            "item": item,
+                            "audio": audio,
+                            "stop_event": self._stop_event,
+                        }
+                        if self._sender_fn is send_audio_to_telegram:
+                            kwargs["raise_on_floodwait"] = True
+                        try:
+                            res = self._sender_fn(**kwargs)
+                            with self._bot_state_lock:
+                                self._bot_last_sent[tok] = time.monotonic()
+                            return res.target_channel, res.file_size_bytes, f" | ربات {chosen_i + 1}"
+                        except TelegramFloodWaitError as fw:
+                            last_fw_err = fw
+                            with self._bot_state_lock:
+                                self._bot_cooldowns[tok] = time.monotonic() + fw.retry_after
+                            self._log(
+                                "WARNING",
+                                f"ربات {chosen_i + 1} محدودیت موقت ({fw.retry_after:.0f}s) گرفت؛ سوییچ به ربات دیگر...",
+                            )
+
+            raise last_fw_err or TelegramSendError("All bots hit FloodWait.")
+        finally:
             audio.cleanup()
-            raise DownloadError("Stopped by user.")
-        return audio
 
     def _run_loop(self, tracks: list[TrackItem]) -> None:
         with self._lock:
             active_epoch = self._settings_epoch
         num_workers = max(1, min(6, self.config.get_settings().download_workers))
-        track_iter = iter(enumerate(tracks, start=1))
-        # Map active Future -> (idx, TrackItem, submit_epoch)
-        pending: dict[Future[DownloadedAudio], tuple[int, TrackItem, int]] = {}
-        last_send_finished_at: float | None = None
-        consecutive_bot_blocks = 0
-        bot_rr_idx = 0
-        bot_cooldowns: dict[str, float] = {}
+        num_bots = max(1, len(self.config.get_settings().get_bot_tokens()))
 
-        pool = ThreadPoolExecutor(max_workers=num_workers, thread_name_prefix="dl-worker")
+        track_iter = iter(enumerate(tracks, start=1))
+        has_more_tracks = True
+        dl_pending: dict[Future[DownloadedAudio], tuple[int, TrackItem, int]] = {}
+        up_pending: dict[Future[tuple[str, int, str]], tuple[int, TrackItem]] = {}
+        bot_rr_idx = 0
+        consecutive_bot_blocks = 0
+
+        dl_pool = ThreadPoolExecutor(max_workers=num_workers, thread_name_prefix="dl-worker")
+        up_pool = ThreadPoolExecutor(max_workers=num_bots, thread_name_prefix="tg-upload")
         try:
-            def submit_until_full() -> None:
+            def submit_downloads() -> None:
+                nonlocal has_more_tracks
+                # Cap buffered items so server disk never fills up
+                max_uploads_buffered = max(2, num_bots * 2)
                 while (
-                    len(pending) < num_workers
+                    has_more_tracks
+                    and len(dl_pending) < num_workers
+                    and len(up_pending) < max_uploads_buffered
                     and not self._stop_event.is_set()
                     and not self._pause_event.is_set()
                 ):
                     try:
                         next_idx, next_item = next(track_iter)
                     except StopIteration:
+                        has_more_tracks = False
                         break
-                    fut = pool.submit(self._download_worker_task, next_item)
-                    pending[fut] = (next_idx, next_item, active_epoch)
+                    fut = dl_pool.submit(self._download_worker_task, next_item)
+                    dl_pending[fut] = (next_idx, next_item, active_epoch)
 
             def refresh_if_settings_changed() -> None:
-                nonlocal active_epoch, num_workers, pool
+                nonlocal active_epoch, num_workers, num_bots, dl_pool, up_pool
                 with self._lock:
                     current_epoch = self._settings_epoch
                 if current_epoch == active_epoch:
                     return
 
                 active_epoch = current_epoch
-                new_workers = max(1, min(6, self.config.get_settings().download_workers))
+                new_settings = self.config.get_settings()
+                new_workers = max(1, min(6, new_settings.download_workers))
+                new_bots = max(1, len(new_settings.get_bot_tokens()))
 
-                # Cancel/drain stale pre-fetched items and re-queue them with updated config/cookies
                 stale_items: list[tuple[int, TrackItem]] = []
-                for s_fut, (s_idx, s_item, _) in list(pending.items()):
-                    pending.pop(s_fut, None)
+                for s_fut, (s_idx, s_item, _) in list(dl_pending.items()):
+                    dl_pending.pop(s_fut, None)
                     s_fut.cancel()
                     if not s_fut.cancelled():
                         try:
@@ -312,34 +535,45 @@ class JobWorker:
                     stale_items.append((s_idx, s_item))
 
                 if new_workers != num_workers:
-                    pool.shutdown(wait=True, cancel_futures=True)
+                    dl_pool.shutdown(wait=True, cancel_futures=True)
                     num_workers = new_workers
-                    pool = ThreadPoolExecutor(max_workers=num_workers, thread_name_prefix="dl-worker")
+                    dl_pool = ThreadPoolExecutor(
+                        max_workers=num_workers, thread_name_prefix="dl-worker"
+                    )
+
+                if new_bots != num_bots:
+                    up_pool.shutdown(wait=True)
+                    num_bots = new_bots
+                    up_pool = ThreadPoolExecutor(
+                        max_workers=num_bots, thread_name_prefix="tg-upload"
+                    )
 
                 for s_idx, s_item in stale_items:
                     if self._stop_event.is_set():
                         break
-                    fut = pool.submit(self._download_worker_task, s_item)
-                    pending[fut] = (s_idx, s_item, active_epoch)
+                    fut = dl_pool.submit(self._download_worker_task, s_item)
+                    dl_pending[fut] = (s_idx, s_item, active_epoch)
 
-            submit_until_full()
+            submit_downloads()
 
-            while pending:
+            while dl_pending or up_pending or (has_more_tracks and not self._stop_event.is_set()):
                 if not self._wait_if_paused():
                     break
                 if self._stop_event.is_set():
                     break
 
                 refresh_if_settings_changed()
-                submit_until_full()
-                if not pending:
-                    break
+                submit_downloads()
+                if not dl_pending and not up_pending:
+                    if not has_more_tracks or self._stop_event.is_set():
+                        break
+                    continue
 
-                # Wait for whichever download finishes first (no head-of-line blocking)
-                done_set: set[Future[DownloadedAudio]] = set()
+                all_futs: list[Future] = list(dl_pending.keys()) + list(up_pending.keys())
+                done_set: set[Future] = set()
                 while not self._stop_event.is_set() and not self._pause_event.is_set():
                     done_set, _ = futures_wait(
-                        pending.keys(), timeout=0.25, return_when=FIRST_COMPLETED
+                        all_futs, timeout=0.25, return_when=FIRST_COMPLETED
                     )
                     if done_set:
                         break
@@ -349,210 +583,128 @@ class JobWorker:
                 if self._pause_event.is_set():
                     continue
 
-                fut = next(iter(done_set))
-                idx, item, item_epoch = pending.pop(fut)
-                # Immediately queue the next track on the freed worker
-                submit_until_full()
-
-                label = f"[#{item.row_number}] {item.artists_display} - {item.track_name}"
-                with self._lock:
-                    self._current_track = label
-                    self._current_step = (
-                        f"آماده‌سازی برای ارسال ({idx}/{len(tracks)} | {num_workers} ورکر هم‌زمان)"
-                    )
-
-                audio: DownloadedAudio | None = None
-                try:
-                    try:
-                        audio = fut.result()
-                    except DownloadError:
-                        # If cookies/settings were updated while this pre-fetched future failed, retry once with new settings
-                        with self._lock:
-                            latest_epoch = self._settings_epoch
-                        if latest_epoch == item_epoch or self._stop_event.is_set():
-                            raise
-                        if not self._wait_if_paused():
-                            break
-                        refresh_if_settings_changed()
-                        if self._stop_event.is_set():
-                            break
-                        with self._lock:
-                            self._current_step = f"تلاش مجدد با تنظیمات/کوکی جدید ({idx}/{len(tracks)})"
-                        audio = self._download_worker_task(item)
-
-                    if self._stop_event.is_set() or audio is None:
-                        break
-                    if not self._wait_if_paused():
-                        break
-
-                    # If settings or cookies changed while this track was downloading, re-download with fresh settings
-                    with self._lock:
-                        latest_epoch = self._settings_epoch
-                    if latest_epoch != item_epoch:
-                        audio.cleanup()
-                        audio = None
-                        refresh_if_settings_changed()
-                        if self._stop_event.is_set():
-                            break
-                        with self._lock:
-                            self._current_step = f"دانلود مجدد با تنظیمات/کوکی جدید ({idx}/{len(tracks)})"
-                        audio = self._download_worker_task(item)
-
-                    settings = self.config.get_settings()
-
-                    # Enforce strictly >= delay_seconds between consecutive Telegram uploads
-                    if last_send_finished_at is not None:
-                        elapsed_since_last = time.monotonic() - last_send_finished_at
-                        remaining_wait = settings.delay_seconds - elapsed_since_last
-                        if remaining_wait > 0:
-                            with self._lock:
-                                self._current_step = (
-                                    f"انتظار {remaining_wait:.1f} ثانیه (محدودیت نرخ تلگرام)..."
-                                )
-                            if not _sleep_interruptible(remaining_wait, self._stop_event):
-                                break
-                            if not self._wait_if_paused():
-                                break
-
-                    size_mb = audio.file_size_bytes / (1024 * 1024)
-                    target_name = (
-                        "چنل >۲۰MB"
-                        if audio.file_size_bytes > int(settings.size_threshold_mb * 1024 * 1024)
-                        else "چنل اصلی"
-                    )
-                    with self._lock:
-                        self._current_step = f"در حال ارسال به {target_name} ({size_mb:.1f} MB)"
-
-                    tokens = settings.get_bot_tokens()
-                    if not tokens:
-                        raise TelegramConfigError("هیچ Telegram Bot Token تنظیم نشده است.")
-
-                    res = None
-                    used_bot_label = ""
-                    if len(tokens) == 1:
-                        res = self._sender_fn(
-                            bot_token=tokens[0],
-                            main_channel_id=settings.main_channel_id,
-                            large_channel_id=settings.large_channel_id,
-                            size_threshold_mb=settings.size_threshold_mb,
-                            item=item,
-                            audio=audio,
-                            stop_event=self._stop_event,
-                        )
-                    else:
-                        last_fw_err: TelegramFloodWaitError | None = None
-                        for attempt_round in range(2):
-                            now = time.monotonic()
-                            ordered_indices = [
-                                (bot_rr_idx + off) % len(tokens) for off in range(len(tokens))
-                            ]
-                            ready_indices = [
-                                i for i in ordered_indices if bot_cooldowns.get(tokens[i], 0.0) <= now
-                            ]
-                            if not ready_indices:
-                                earliest_idx = min(
-                                    ordered_indices, key=lambda i: bot_cooldowns.get(tokens[i], 0.0)
-                                )
-                                wait_s = max(0.0, bot_cooldowns.get(tokens[earliest_idx], 0.0) - now)
-                                if wait_s > 0:
-                                    with self._lock:
-                                        self._current_step = f"هر دو ربات در انتظار FloodWait ({wait_s:.0f}s)..."
-                                    if not _sleep_interruptible(wait_s, self._stop_event):
-                                        raise TelegramSendError("Stopped by user.")
-                                ready_indices = [earliest_idx]
-
-                            for chosen_i in ready_indices:
-                                tok = tokens[chosen_i]
-                                kwargs = {
-                                    "bot_token": tok,
-                                    "main_channel_id": settings.main_channel_id,
-                                    "large_channel_id": settings.large_channel_id,
-                                    "size_threshold_mb": settings.size_threshold_mb,
-                                    "item": item,
-                                    "audio": audio,
-                                    "stop_event": self._stop_event,
-                                }
-                                if self._sender_fn is send_audio_to_telegram:
-                                    kwargs["raise_on_floodwait"] = True
-                                try:
-                                    res = self._sender_fn(**kwargs)
-                                    bot_rr_idx = (chosen_i + 1) % len(tokens)
-                                    used_bot_label = f" | ربات {chosen_i + 1}"
-                                    break
-                                except TelegramFloodWaitError as fw:
-                                    last_fw_err = fw
-                                    bot_cooldowns[tok] = time.monotonic() + fw.retry_after
-                                    self._log(
-                                        "WARNING",
-                                        f"ربات {chosen_i + 1} محدودیت موقت ({fw.retry_after:.0f}s) گرفت؛ استفاده از ربات دیگر...",
-                                    )
-                            if res is not None:
-                                break
-                        if res is None:
-                            raise last_fw_err or TelegramSendError("All bots hit FloodWait.")
-
-                    last_send_finished_at = time.monotonic()
-
-                    self.db.mark_sent(
-                        item,
-                        target_channel=res.target_channel,
-                        file_size_bytes=res.file_size_bytes,
-                    )
-                    with self._lock:
-                        self._processed_count += 1
-                        if res.target_channel == "large":
-                            self._sent_large_count += 1
-                        else:
-                            self._sent_main_count += 1
-
-                    self._log(
-                        "SUCCESS",
-                        f"ارسال شد ({res.target_channel}, {size_mb:.1f} MB{used_bot_label}): {label}",
-                    )
-                    consecutive_bot_blocks = 0
-                except TelegramConfigError as exc:
-                    msg = str(exc)
-                    with self._lock:
-                        self._last_error = msg
-                    self._log("ERROR", f"خطای تنظیمات تلگرام — توقف خودکار: {msg}")
-                    self._send_admin_alert(f"🚨 خطای تنظیمات تلگرام — توقف خودکار:\n{msg}")
-                    self._stop_event.set()
-                    break
-                except (DownloadError, TelegramSendError, Exception) as exc:
+                for fut in done_set:
                     if self._stop_event.is_set():
                         break
-                    err_msg = str(exc) or exc.__class__.__name__
-                    self.db.mark_failed(item, error_message=err_msg)
-                    with self._lock:
-                        self._processed_count += 1
-                        self._failed_count += 1
-                        self._last_error = f"{label}: {err_msg}"
-                    self._log("ERROR", f"ناموفق {label} -> {err_msg}")
-                    self._send_admin_alert(f"❌ ناموفق {label}\nعلت: {err_msg}")
 
-                    low_err = err_msg.lower()
-                    if "sign in to confirm" in low_err or "not a bot" in low_err:
-                        consecutive_bot_blocks += 1
-                        if consecutive_bot_blocks >= 3:
+                    if fut in dl_pending:
+                        idx, item, item_epoch = dl_pending.pop(fut)
+                        label = f"[#{item.row_number}] {item.artists_display} - {item.track_name}"
+                        audio: DownloadedAudio | None = None
+                        try:
+                            try:
+                                audio = fut.result()
+                            except DownloadError:
+                                with self._lock:
+                                    latest_epoch = self._settings_epoch
+                                if latest_epoch == item_epoch or self._stop_event.is_set():
+                                    raise
+                                refresh_if_settings_changed()
+                                if self._stop_event.is_set():
+                                    break
+                                audio = self._download_worker_task(item)
+
                             with self._lock:
-                                if self._state == "running":
-                                    self._pause_event.set()
-                                    self._state = "paused"
-                                    self._pause_started_at = time.monotonic()
-                                    self._current_step = "متوقف موقت: نیاز به cookies.txt جدید"
-                            self._log(
-                                "WARNING",
-                                "یوتیوب ۳ بار پیاپی خطای Bot Check داد. صف خودکار Pause شد — لطفاً cookies.txt جدید (از پنجره Incognito) آپلود کرده و دکمه Resume را بزنید.",
+                                latest_epoch = self._settings_epoch
+                            if latest_epoch != item_epoch:
+                                audio.cleanup()
+                                audio = None
+                                refresh_if_settings_changed()
+                                if self._stop_event.is_set():
+                                    break
+                                audio = self._download_worker_task(item)
+
+                            with self._lock:
+                                self._current_track = label
+                                self._current_step = (
+                                    f"در حال آپلود موازی ({idx}/{len(tracks)} | {num_workers} دانلود / {num_bots} ربات)"
+                                )
+
+                            chosen_bot = bot_rr_idx
+                            bot_rr_idx = (bot_rr_idx + 1) % max(1, num_bots)
+                            up_fut = up_pool.submit(self._upload_worker_task, item, audio, chosen_bot)
+                            up_pending[up_fut] = (idx, item)
+                            audio = None  # ownership transferred to _upload_worker_task
+                        except (DownloadError, Exception) as exc:
+                            if audio is not None:
+                                audio.cleanup()
+                            if self._stop_event.is_set():
+                                break
+                            err_msg = str(exc) or exc.__class__.__name__
+                            self.db.mark_failed(item, error_message=err_msg)
+                            with self._lock:
+                                self._processed_count += 1
+                                self._failed_count += 1
+                                self._last_error = f"{label}: {err_msg}"
+                            self._log("ERROR", f"ناموفق {label} -> {err_msg}")
+                            self._send_admin_alert(f"❌ ناموفق {label}\nعلت: {err_msg}")
+
+                            low_err = err_msg.lower()
+                            if "sign in to confirm" in low_err or "not a bot" in low_err:
+                                consecutive_bot_blocks += 1
+                                if consecutive_bot_blocks >= 3 or "همه کوکی‌ها منقضی شدند" in err_msg:
+                                    with self._lock:
+                                        if self._state == "running":
+                                            self._pause_event.set()
+                                            self._state = "paused"
+                                            self._pause_started_at = time.monotonic()
+                                            self._current_step = "متوقف موقت: نیاز به cookies.txt جدید"
+                                    self._log(
+                                        "WARNING",
+                                        "یوتیوب خطای Bot Check داد و کوکی سالمی نمانده است. صف خودکار Pause شد — cookies.txt جدید آپلود و Resume کنید.",
+                                    )
+                                    self._send_admin_alert(
+                                        "⚠️ توقف موقت خودکار (Pause):\nکوکی‌های یوتیوب منقضی شدند. لطفاً cookies.txt جدید آپلود کرده و Resume بزنید."
+                                    )
+                                    consecutive_bot_blocks = 0
+                            else:
+                                consecutive_bot_blocks = 0
+
+                        submit_downloads()
+
+                    elif fut in up_pending:
+                        idx, item = up_pending.pop(fut)
+                        label = f"[#{item.row_number}] {item.artists_display} - {item.track_name}"
+                        try:
+                            target_channel, file_size_bytes, bot_lbl = fut.result()
+                            size_mb = file_size_bytes / (1024 * 1024)
+                            self.db.mark_sent(
+                                item,
+                                target_channel=target_channel,
+                                file_size_bytes=file_size_bytes,
                             )
-                            self._send_admin_alert(
-                                "⚠️ توقف موقت خودکار (Pause):\nیوتیوب ۳ بار پیاپی خطای Bot Check داد. لطفاً cookies.txt جدید آپلود کرده و Resume بزنید."
+                            with self._lock:
+                                self._processed_count += 1
+                                if target_channel == "large":
+                                    self._sent_large_count += 1
+                                else:
+                                    self._sent_main_count += 1
+                            self._log(
+                                "SUCCESS",
+                                f"ارسال شد ({target_channel}, {size_mb:.1f} MB{bot_lbl}): {label}",
                             )
                             consecutive_bot_blocks = 0
-                    else:
-                        consecutive_bot_blocks = 0
-                finally:
-                    if audio is not None:
-                        audio.cleanup()
+                        except TelegramConfigError as exc:
+                            msg = str(exc)
+                            with self._lock:
+                                self._last_error = msg
+                            self._log("ERROR", f"خطای تنظیمات تلگرام — توقف خودکار: {msg}")
+                            self._send_admin_alert(f"🚨 خطای تنظیمات تلگرام — توقف خودکار:\n{msg}")
+                            self._stop_event.set()
+                            break
+                        except (TelegramSendError, Exception) as exc:
+                            if self._stop_event.is_set():
+                                break
+                            err_msg = str(exc) or exc.__class__.__name__
+                            self.db.mark_failed(item, error_message=err_msg)
+                            with self._lock:
+                                self._processed_count += 1
+                                self._failed_count += 1
+                                self._last_error = f"{label}: {err_msg}"
+                            self._log("ERROR", f"ناموفق {label} -> {err_msg}")
+                            self._send_admin_alert(f"❌ ناموفق {label}\nعلت: {err_msg}")
+
+                        submit_downloads()
 
             if self._stop_event.is_set():
                 self._log("WARNING", "پردازش متوقف شد.")
@@ -562,11 +714,10 @@ class JobWorker:
                     f"پایان صف ارسال! موفق (اصلی: {self._sent_main_count} | >۲۰MB: {self._sent_large_count}) | ناموفق: {self._failed_count}",
                 )
         finally:
-            # Cancel unstarted futures, wait for running downloads, and clean up any remaining temp dirs
-            for f in pending:
+            for f in dl_pending:
                 f.cancel()
-            pool.shutdown(wait=True, cancel_futures=True)
-            for f in pending:
+            dl_pool.shutdown(wait=True, cancel_futures=True)
+            for f in dl_pending:
                 if f.done() and not f.cancelled():
                     try:
                         leftover = f.result()
@@ -574,6 +725,8 @@ class JobWorker:
                             leftover.cleanup()
                     except Exception:
                         pass
+
+            up_pool.shutdown(wait=True, cancel_futures=True)
 
             with self._lock:
                 self._state = "idle"
@@ -618,4 +771,5 @@ class JobWorker:
                 "current_track": self._current_track,
                 "current_step": self._current_step,
                 "last_error": self._last_error,
+                "expired_cookie_slots": self.get_expired_cookie_slots(),
             }
