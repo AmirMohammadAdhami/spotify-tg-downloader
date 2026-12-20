@@ -1577,3 +1577,126 @@ def test_custom_blocked_keywords_filter_csv_artists_and_youtube(
     worker.wait_until_idle(timeout=5.0)
     assert sent_titles == ["Clean Original Song"]
     db.close()
+
+
+def test_artist_id_cache_and_async_discovery_auto_start(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    from datetime import datetime, timedelta, timezone
+
+    from app.telegram_sender import SendResult
+
+    today = datetime.now(timezone.utc).date()
+    recent_date = (today - timedelta(days=2)).isoformat()
+    old_date = (today - timedelta(days=90)).isoformat()
+
+    search_calls = 0
+
+    class FakeDeezerCachedClient:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def close(self):
+            pass
+
+        def get(self, url, params=None):
+            nonlocal search_calls
+            req = httpx.Request("GET", url)
+            if "/search/artist" in url:
+                search_calls += 1
+                return httpx.Response(200, request=req, json={"data": [{"id": 88, "name": "Hoomaan", "nb_fan": 1000}]})
+            if "/artist/88/albums" in url:
+                return httpx.Response(
+                    200,
+                    request=req,
+                    json={
+                        "data": [
+                            {"id": 20, "title": "Fresh Single", "release_date": recent_date, "record_type": "single"},
+                            {"id": 21, "title": "Old Album", "release_date": old_date, "record_type": "album"},
+                        ],
+                        "next": "https://api.deezer.com/artist/88/albums?index=25",  # Must NOT be fetched due to early stop!
+                    },
+                )
+            if "/album/20/tracks" in url:
+                return httpx.Response(
+                    200,
+                    request=req,
+                    json={"data": [{"id": 2001, "title": "Fresh Track", "duration": 200, "artist": {"name": "Hoomaan"}}]},
+                )
+            raise AssertionError(f"Unexpected paginated call: {url}")
+
+    cache_file = tmp_path / "artist_id_cache.json"
+    with patch("app.artist_fetcher.httpx.Client", FakeDeezerCachedClient):
+        r1 = fetch_artists_tracks(["Hoomaan"], recent_days=15, cache_path=cache_file)
+        assert len(r1.tracks) == 1
+        assert search_calls == 1
+        # Second scan uses cache and skips /search/artist completely!
+        r2 = fetch_artists_tracks(["Hoomaan"], recent_days=15, cache_path=cache_file)
+        assert len(r2.tracks) == 1
+        assert search_calls == 1
+
+    # Now test async background discovery + auto_start via API
+    monkeypatch.setenv("ADMIN_PASSWORD", "secret")
+    cfg = ConfigManager(data_dir=tmp_path / "data", temp_dir=tmp_path / "tmp")
+    cfg.update_settings(telegram_bot_token="111:BOT1", main_channel_id="@main", delay_seconds=0.5)
+    db = StateDB(cfg.db_path)
+
+    sent_titles: list[str] = []
+
+    def mock_dl(item: TrackItem, *, temp_root: Path, bitrate: str, cookies_path):
+        wd = temp_root / f"ad_{item.row_number}"
+        wd.mkdir(parents=True, exist_ok=True)
+        m4a = wd / "a.m4a"
+        m4a.write_bytes(b"M4A" * 10)
+        return DownloadedAudio(
+            work_dir=wd,
+            mp3_path=m4a,
+            thumbnail_path=None,
+            file_size_bytes=30,
+            duration_seconds=180,
+            source_url="https://youtube.com/watch?v=1",
+            matched_title=item.track_name,
+            mime_type="audio/mp4",
+            file_ext=".m4a",
+        )
+
+    def mock_send(*, bot_token, main_channel_id, large_channel_id, size_threshold_mb, item, audio, stop_event):
+        sent_titles.append(item.track_name)
+        return SendResult(target_channel="main", chat_id=main_channel_id, message_id=1, file_size_bytes=30)
+
+    def mock_artist_fetcher(artists: list[str], *, recent_days: int | None = None):
+        return ArtistDiscoveryResult(
+            tracks=[_sample_item(1, "dz:99", "Async Recent Song", "Hoomaan")],
+            artist_errors=[],
+        )
+
+    worker = JobWorker(cfg, db, downloader_fn=mock_dl, sender_fn=mock_send)
+    app = create_app(config_manager=cfg, db=db, worker=worker, artist_fetcher_fn=mock_artist_fetcher)
+    client = TestClient(app)
+    assert client.post("/api/login", json={"password": "secret"}).status_code == 200
+
+    st = client.post(
+        "/api/artists/discover/start",
+        json={"artists": ["Hoomaan"], "recent_days": 15, "auto_start": True},
+    )
+    assert st.status_code == 200
+
+    deadline = time.monotonic() + 5.0
+    while time.monotonic() < deadline:
+        cur = client.get("/api/artists/discover/status").json()
+        if cur["state"] == "done":
+            break
+        time.sleep(0.05)
+
+    final_disc = client.get("/api/artists/discover/status").json()
+    assert final_disc["state"] == "done"
+    assert final_disc["auto_started"] is True
+    worker.wait_until_idle(timeout=5.0)
+    assert sent_titles == ["Async Recent Song"]
+    db.close()

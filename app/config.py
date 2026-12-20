@@ -115,6 +115,7 @@ class ConfigManager:
         self.csv_path = self.data_dir / "current.csv"
         self.backup_csv_path = self.data_dir / "backup.csv"
         self.artist_queue_path = self.data_dir / "artist_queue.json"
+        self.artist_id_cache_path = self.data_dir / "artist_id_cache.json"
         self.cookies_path = self.data_dir / "cookies.txt"
         self.cookie_slot_paths = [
             self.cookies_path,

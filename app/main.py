@@ -8,6 +8,7 @@ import hashlib
 import hmac
 import json
 import os
+import threading
 import time
 from pathlib import Path
 from typing import Any, Callable
@@ -93,6 +94,10 @@ class ArtistStartRequest(ArtistDiscoverRequest):
     limit: int | None = Field(default=None, ge=1)
 
 
+class ArtistAsyncDiscoverRequest(ArtistStartRequest):
+    auto_start: bool = False
+
+
 def _sign_token(secret: str, exp: int) -> str:
     payload = base64.urlsafe_b64encode(json.dumps({"exp": exp}).encode("utf-8")).decode("ascii")
     sig = hmac.new(secret.encode("utf-8"), payload.encode("utf-8"), hashlib.sha256).hexdigest()
@@ -130,6 +135,21 @@ def create_app(
     app.state.db = state_db
     app.state.worker = job_worker
     app.state.last_artist_discovery = None
+
+    disc_lock = threading.Lock()
+    disc_stop_event = threading.Event()
+    disc_thread: threading.Thread | None = None
+    disc_state: dict[str, Any] = {
+        "state": "idle",  # idle | running | stopping | done | error
+        "total_artists": 0,
+        "done_artists": 0,
+        "current_artist": "",
+        "raw_found": 0,
+        "percent": 0.0,
+        "error": "",
+        "auto_started": False,
+        "result": None,
+    }
 
     def require_auth(request: Request) -> None:
         cookie = request.cookies.get(SESSION_COOKIE_NAME)
@@ -569,18 +589,28 @@ def create_app(
         except Exception:
             return None
 
-    def _run_artist_discovery(body: ArtistDiscoverRequest) -> dict[str, Any]:
-        cleaned = [a.strip() for a in body.artists if a and a.strip()]
-        if not cleaned:
-            raise HTTPException(status_code=400, detail="حداقل یک نام آرتیست وارد یا انتخاب کنید.")
+    def _call_artist_fetcher(
+        cleaned: list[str],
+        *,
+        recent_days: int | None,
+        stop_event: threading.Event | None = None,
+        on_progress: Callable[[int, int, str, int], None] | None = None,
+    ) -> ArtistDiscoveryResult:
+        if artist_fetcher_fn is fetch_artists_tracks:
+            return artist_fetcher_fn(
+                cleaned,
+                recent_days=recent_days,
+                cache_path=cfg.artist_id_cache_path,
+                stop_event=stop_event,
+                on_progress=on_progress,
+            )
+        return artist_fetcher_fn(cleaned, recent_days=recent_days)
 
-        try:
-            disc = artist_fetcher_fn(cleaned, recent_days=body.recent_days)
-        except ValueError as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
-        except Exception as exc:
-            raise HTTPException(status_code=502, detail=f"خطا در دریافت لیست آهنگ‌ها: {exc}") from exc
-
+    def _finalize_artist_discovery(
+        cleaned: list[str],
+        body: ArtistDiscoverRequest,
+        disc: ArtistDiscoveryResult,
+    ) -> tuple[dict[str, Any], list[TrackItem], int]:
         _save_artist_queue(
             artists=cleaned,
             recent_days=body.recent_days,
@@ -612,26 +642,139 @@ def create_app(
             cfg.get_settings().blocked_keywords,
             backup_mtime,
         )
+        skipped_total = skipped_in_backup + skipped_already_sent + skipped_by_keywords
         app.state.last_artist_discovery = {
             "key": cache_key,
             "ready_tracks": ready_tracks,
             "total_found": len(disc.tracks),
-            "skipped_total": skipped_in_backup + skipped_already_sent + skipped_by_keywords,
+            "skipped_total": skipped_total,
         }
 
-        return {
+        payload = {
             "total_found": len(disc.tracks),
             "skipped_in_backup": skipped_in_backup,
             "skipped_already_sent": skipped_already_sent,
             "skipped_by_keywords": skipped_by_keywords,
             "ready_count": len(ready_tracks),
-            "artist_errors": disc.artist_errors,
+            "artist_errors": disc.artist_errors[:50],
+            "artist_error_count": len(disc.artist_errors),
             "tracks": items_preview[:300],
         }
+        return payload, ready_tracks, skipped_total
+
+    def _run_artist_discovery(body: ArtistDiscoverRequest) -> dict[str, Any]:
+        cleaned = [a.strip() for a in body.artists if a and a.strip()]
+        if not cleaned:
+            raise HTTPException(status_code=400, detail="حداقل یک نام آرتیست وارد یا انتخاب کنید.")
+
+        try:
+            disc = _call_artist_fetcher(cleaned, recent_days=body.recent_days)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except Exception as exc:
+            raise HTTPException(status_code=502, detail=f"خطا در دریافت لیست آهنگ‌ها: {exc}") from exc
+
+        payload, _, _ = _finalize_artist_discovery(cleaned, body, disc)
+        return payload
 
     @app.post("/api/artists/discover", dependencies=[Depends(require_auth)])
     def discover_artists(body: ArtistDiscoverRequest) -> dict[str, Any]:
         return _run_artist_discovery(body)
+
+    @app.post("/api/artists/discover/start", dependencies=[Depends(require_auth)])
+    def start_async_artist_discovery(body: ArtistAsyncDiscoverRequest) -> dict[str, Any]:
+        nonlocal disc_thread
+        cleaned = [a.strip() for a in body.artists if a and a.strip()]
+        if not cleaned:
+            raise HTTPException(status_code=400, detail="حداقل یک نام آرتیست وارد یا انتخاب کنید.")
+
+        with disc_lock:
+            if disc_thread and disc_thread.is_alive():
+                raise HTTPException(status_code=409, detail="اسکن آرتیست‌ها در حال اجراست.")
+            disc_stop_event.clear()
+            disc_state.update(
+                {
+                    "state": "running",
+                    "total_artists": len(cleaned),
+                    "done_artists": 0,
+                    "current_artist": "",
+                    "raw_found": 0,
+                    "percent": 0.0,
+                    "error": "",
+                    "auto_started": False,
+                    "result": None,
+                }
+            )
+
+            def _worker() -> None:
+                def on_prog(done: int, total: int, cur_artist: str, raw_cnt: int) -> None:
+                    with disc_lock:
+                        disc_state["done_artists"] = done
+                        disc_state["total_artists"] = total
+                        disc_state["current_artist"] = cur_artist
+                        disc_state["raw_found"] = raw_cnt
+                        disc_state["percent"] = round((done / total) * 100, 1) if total else 0.0
+
+                try:
+                    disc = _call_artist_fetcher(
+                        cleaned,
+                        recent_days=body.recent_days,
+                        stop_event=disc_stop_event,
+                        on_progress=on_prog,
+                    )
+                    payload, ready_tracks, skipped_total = _finalize_artist_discovery(
+                        cleaned, body, disc
+                    )
+                    auto_started = False
+                    if body.auto_start and ready_tracks and not disc_stop_event.is_set():
+                        try:
+                            job_worker.start(
+                                JobFilterOptions(
+                                    limit=body.limit,
+                                    skip_sent=body.skip_sent,
+                                    exclude_backup=body.exclude_backup,
+                                    exclude_keywords=body.exclude_keywords,
+                                    mode="artist",
+                                ),
+                                custom_tracks=ready_tracks,
+                                custom_matched=len(disc.tracks),
+                                custom_skipped=skipped_total,
+                            )
+                            auto_started = True
+                        except Exception as exc:
+                            state_db.add_log("ERROR", f"خطا در شروع خودکار دانلود آرتیست‌ها: {exc}")
+
+                    with disc_lock:
+                        disc_state["state"] = "done"
+                        disc_state["percent"] = 100.0 if not disc_stop_event.is_set() else disc_state["percent"]
+                        disc_state["result"] = payload
+                        disc_state["auto_started"] = auto_started
+                    state_db.add_log(
+                        "INFO",
+                        f"اسکن {len(cleaned)} آرتیست پایان یافت: {payload['total_found']} آهنگ کل | {payload['ready_count']} آماده دانلود.",
+                    )
+                except Exception as exc:
+                    with disc_lock:
+                        disc_state["state"] = "error"
+                        disc_state["error"] = str(exc)
+                    state_db.add_log("ERROR", f"خطا در اسکن آرتیست‌ها: {exc}")
+
+            disc_thread = threading.Thread(target=_worker, daemon=True, name="artist-discover")
+            disc_thread.start()
+            return dict(disc_state)
+
+    @app.get("/api/artists/discover/status", dependencies=[Depends(require_auth)])
+    def get_async_artist_discovery_status() -> dict[str, Any]:
+        with disc_lock:
+            return dict(disc_state)
+
+    @app.post("/api/artists/discover/stop", dependencies=[Depends(require_auth)])
+    def stop_async_artist_discovery() -> dict[str, Any]:
+        with disc_lock:
+            if disc_state["state"] == "running":
+                disc_stop_event.set()
+                disc_state["state"] = "stopping"
+            return dict(disc_state)
 
     @app.get("/api/artists/queue", dependencies=[Depends(require_auth)])
     def get_saved_artist_queue() -> dict[str, Any]:

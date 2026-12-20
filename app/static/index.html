@@ -630,6 +630,16 @@
         <div id="artistDiscoverySummary" class="badge">آماده جستجو</div>
       </div>
 
+      <div id="artistScanProgressBox" class="hidden" style="background: var(--bg); border: 1px solid var(--border); border-radius: 10px; padding: 10px 12px; margin-bottom: 10px;">
+        <div style="display:flex; justify-content:space-between; align-items:center; gap:8px;">
+          <span id="artistScanProgressText" class="muted">در حال اسکن...</span>
+          <button id="stopArtistScanBtn" type="button" class="btn-danger btn-sm">توقف اسکن</button>
+        </div>
+        <div class="progress-bar-bg" style="height: 10px; margin-top: 8px; margin-bottom: 0;">
+          <div id="artistScanProgressFill" class="progress-bar-fill"></div>
+        </div>
+      </div>
+
       <div id="artistPreviewWrap" class="table-wrap hidden" style="max-height: 250px;">
         <table>
           <thead>
@@ -760,6 +770,7 @@
       await loadArtistQueue();
       await refreshStatus();
       await refreshPreview();
+      checkArtistDiscoveryLoop();
       if (!pollTimer) {
         pollTimer = setInterval(refreshStatus, 1800);
       }
@@ -1409,6 +1420,66 @@
       }
     });
 
+    let artistScanTimer = null;
+
+    async function pollArtistDiscoveryOnce() {
+      try {
+        const st = await api("/api/artists/discover/status");
+        const box = $("artistScanProgressBox");
+        if (st.state === "running" || st.state === "stopping") {
+          box.classList.remove("hidden");
+          $("artistScanProgressFill").style.width = `${st.percent || 0}%`;
+          $("artistScanProgressText").textContent =
+            st.state === "stopping"
+              ? "در حال توقف اسکن آرتیست‌ها..."
+              : `اسکن آرتیست ${st.done_artists} از ${st.total_artists} (${st.current_artist || "..."}) — ${st.raw_found} آهنگ خام پیداشده (${st.percent}%)`;
+          $("artistDiscoverySummary").textContent = `در حال اسکن (${st.percent}%)`;
+          return true;
+        }
+
+        if (artistScanTimer) {
+          clearInterval(artistScanTimer);
+          artistScanTimer = null;
+        }
+        box.classList.add("hidden");
+
+        if (st.state === "done" && st.result) {
+          renderArtistDiscovery(st.result);
+          await loadArtistQueue();
+          if (st.auto_started) {
+            showToast(`دانلود و ارسال ${st.result.ready_count} آهنگ جدید شروع شد.`);
+            await refreshStatus();
+          } else if (st.result.ready_count === 0) {
+            showToast("اسکن تمام شد؛ آهنگ جدیدی (خارج از بکاپ و ارسال‌شده‌ها) پیدا نشد.", "warn");
+          } else {
+            showToast(`اسکن تمام شد: ${st.result.ready_count} آهنگ آماده دانلود.`);
+          }
+        } else if (st.state === "error") {
+          $("artistDiscoverySummary").textContent = "خطا";
+          showToast(st.error || "خطا در اسکن آرتیست‌ها", "err");
+        }
+        return false;
+      } catch {
+        return false;
+      }
+    }
+
+    async function checkArtistDiscoveryLoop() {
+      const running = await pollArtistDiscoveryOnce();
+      if (running && !artistScanTimer) {
+        artistScanTimer = setInterval(pollArtistDiscoveryOnce, 1200);
+      }
+    }
+
+    $("stopArtistScanBtn").addEventListener("click", async () => {
+      try {
+        await api("/api/artists/discover/stop", { method: "POST" });
+        await pollArtistDiscoveryOnce();
+      } catch (err) {
+        showToast(err.message, "err");
+      }
+    });
+
     async function runArtistAction(artists, recentDays, startImmediately, limit = null) {
       if (!artists.length) {
         showToast("حداقل یک نام آرتیست وارد یا انتخاب کنید.", "err");
@@ -1417,28 +1488,22 @@
       const exclude_backup = $("artistExcludeBackupChk").checked;
       const skip_sent = $("artistSkipSentChk").checked;
       const exclude_keywords = $("artistExcludeKeywordsChk").checked;
-      $("artistDiscoverySummary").textContent = "در حال جستجوی دیسکوگرافی آرتیست‌ها...";
+      $("artistDiscoverySummary").textContent = "در حال شروع اسکن...";
       try {
-        const disc = await api("/api/artists/discover", {
+        await api("/api/artists/discover/start", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ artists, recent_days: recentDays, exclude_backup, skip_sent, exclude_keywords }),
+          body: JSON.stringify({
+            artists,
+            recent_days: recentDays,
+            exclude_backup,
+            skip_sent,
+            exclude_keywords,
+            limit,
+            auto_start: startImmediately,
+          }),
         });
-        renderArtistDiscovery(disc);
-        await loadArtistQueue();
-        if (startImmediately) {
-          if (disc.ready_count === 0) {
-            showToast("آهنگ جدیدی (خارج از دیتابیس بکاپ و ارسال‌شده‌ها) پیدا نشد.", "warn");
-            return;
-          }
-          await api("/api/artists/start", {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ artists, recent_days: recentDays, exclude_backup, skip_sent, exclude_keywords, limit }),
-          });
-          showToast(`دانلود و ارسال ${disc.ready_count} آهنگ جدید شروع شد.`);
-          await refreshStatus();
-        }
+        await checkArtistDiscoveryLoop();
       } catch (err) {
         $("artistDiscoverySummary").textContent = "خطا";
         showToast(err.message, "err");
