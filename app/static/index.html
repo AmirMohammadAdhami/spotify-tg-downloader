@@ -460,6 +460,22 @@
             <input id="thresholdInput" type="number" class="ltr" min="1" max="48" step="1" value="20" />
           </div>
         </div>
+        <div class="form-row">
+          <label for="blockedKeywordsInput">فیلتر کلمات ممنوعه (تایتل آهنگ، آلبوم و جستجوی یوتیوب — با کاما جدا کنید)</label>
+          <input id="blockedKeywordsInput" type="text" class="ltr" placeholder="mix, mixed, remix, remixed, mashup, ..." />
+          <div class="btn-row" style="margin-top: 6px;">
+            <span class="muted">افزودن سریع:</span>
+            <button type="button" class="btn-sm add-kw-chip" data-kw="mix">+ mix</button>
+            <button type="button" class="btn-sm add-kw-chip" data-kw="remix">+ remix</button>
+            <button type="button" class="btn-sm add-kw-chip" data-kw="live">+ live</button>
+            <button type="button" class="btn-sm add-kw-chip" data-kw="slowed">+ slowed</button>
+            <button type="button" class="btn-sm add-kw-chip" data-kw="reverb">+ reverb</button>
+            <button type="button" class="btn-sm add-kw-chip" data-kw="cover">+ cover</button>
+            <button type="button" class="btn-sm add-kw-chip" data-kw="karaoke">+ karaoke</button>
+            <button type="button" class="btn-sm add-kw-chip" data-kw="ریمیکس">+ ریمیکس</button>
+            <button type="button" class="btn-sm add-kw-chip" data-kw="میکس">+ میکس</button>
+          </div>
+        </div>
         <div class="btn-row">
           <button id="saveConfigBtn" class="btn-primary">ذخیره تنظیمات</button>
           <button id="testTelegramBtn" class="btn-info">تست اتصال ربات و چنل‌ها</button>
@@ -507,6 +523,10 @@
           <label class="check-row">
             <input type="checkbox" id="excludeBackupChk" checked />
             <span>رد کردن آهنگ‌هایی که در فایل دیتابیس بکاپ وجود دارند (فقط جدیدها)</span>
+          </label>
+          <label class="check-row">
+            <input type="checkbox" id="excludeKeywordsChk" checked />
+            <span>حذف آهنگ‌های دارای کلمات ممنوعه</span>
           </label>
         </div>
         <div id="previewBox" class="badge">در حال بررسی...</div>
@@ -601,6 +621,10 @@
           <label class="check-row">
             <input type="checkbox" id="artistSkipSentChk" checked />
             <span>حذف آهنگ‌های ارسال‌شده قبلی</span>
+          </label>
+          <label class="check-row">
+            <input type="checkbox" id="artistExcludeKeywordsChk" checked />
+            <span>حذف آهنگ‌های دارای کلمات ممنوعه</span>
           </label>
         </div>
         <div id="artistDiscoverySummary" class="badge">آماده جستجو</div>
@@ -775,6 +799,7 @@
       $("delayInput").value = cfg.delay_seconds ?? 3.5;
       $("thresholdInput").value = cfg.size_threshold_mb ?? 20;
       $("cookiesEnabledChk").checked = !!cfg.cookies_enabled;
+      $("blockedKeywordsInput").value = cfg.blocked_keywords ?? "";
 
       if (cfg.csv_exists) {
         $("csvInfo").textContent = `${cfg.csv_filename || "current.csv"} — ${totalCsvTracks} آهنگ`;
@@ -826,7 +851,8 @@
       const search = $("searchInput").value.trim();
       const skip_sent = $("skipSentChk").checked;
       const exclude_backup = $("excludeBackupChk").checked;
-      return { start_row: sr, end_row: er, limit: lim, search, skip_sent, exclude_backup };
+      const exclude_keywords = $("excludeKeywordsChk").checked;
+      return { start_row: sr, end_row: er, limit: lim, search, skip_sent, exclude_backup, exclude_keywords };
     }
 
     async function refreshPreview() {
@@ -839,6 +865,7 @@
         if (f.search) params.set("search", f.search);
         params.set("skip_sent", String(f.skip_sent));
         params.set("exclude_backup", String(f.exclude_backup));
+        params.set("exclude_keywords", String(f.exclude_keywords));
 
         const p = await api(`/api/csv/preview?${params.toString()}`);
         if (!p.csv_exists) {
@@ -846,8 +873,9 @@
           return;
         }
         const backupPart = p.skipped_in_backup > 0 ? ` | موجود در بکاپ: ${p.skipped_in_backup}` : "";
+        const kwPart = p.skipped_by_keywords > 0 ? ` | فیلتر کلمات: ${p.skipped_by_keywords}` : "";
         $("previewBox").textContent =
-          `در بازه: ${p.matched_range_search}${backupPart} | ردشده قبلی: ${p.skipped_already_sent} | آماده ارسال: ${p.ready_to_send}`;
+          `در بازه: ${p.matched_range_search}${backupPart}${kwPart} | ردشده قبلی: ${p.skipped_already_sent} | آماده ارسال: ${p.ready_to_send}`;
       } catch (e) {
         $("previewBox").textContent = e.message;
       }
@@ -1046,6 +1074,7 @@
           delay_seconds: parseFloat($("delayInput").value || "3.5"),
           size_threshold_mb: parseFloat($("thresholdInput").value || "20"),
           cookies_enabled: $("cookiesEnabledChk").checked,
+          blocked_keywords: $("blockedKeywordsInput").value.trim(),
         };
         const tok = $("botTokenInput").value.trim();
         if (tok) payload.telegram_bot_token = tok;
@@ -1154,7 +1183,21 @@
       schedulePreview();
     });
 
-    ["startRowInput", "endRowInput", "limitInput", "searchInput", "skipSentChk", "excludeBackupChk"].forEach((id) => {
+    document.querySelectorAll(".add-kw-chip").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const kw = btn.getAttribute("data-kw");
+        const cur = $("blockedKeywordsInput").value
+          .split(/[,،;\n]+/)
+          .map((s) => s.trim())
+          .filter(Boolean);
+        if (!cur.some((x) => x.toLowerCase() === kw.toLowerCase())) {
+          cur.push(kw);
+          $("blockedKeywordsInput").value = cur.join(", ");
+        }
+      });
+    });
+
+    ["startRowInput", "endRowInput", "limitInput", "searchInput", "skipSentChk", "excludeBackupChk", "excludeKeywordsChk"].forEach((id) => {
       $(id).addEventListener("input", schedulePreview);
       $(id).addEventListener("change", schedulePreview);
     });
@@ -1271,8 +1314,9 @@
 
     function renderArtistDiscovery(res) {
       const errNote = res.artist_errors && res.artist_errors.length ? ` | خطاها: ${res.artist_errors.length}` : "";
+      const kwNote = res.skipped_by_keywords > 0 ? ` | فیلتر کلمات: ${res.skipped_by_keywords}` : "";
       $("artistDiscoverySummary").textContent =
-        `پیداشده: ${res.total_found} | در بکاپ: ${res.skipped_in_backup} | ارسال‌شده قبلی: ${res.skipped_already_sent} | آماده دانلود: ${res.ready_count}${errNote}`;
+        `پیداشده: ${res.total_found} | در بکاپ: ${res.skipped_in_backup}${kwNote} | ارسال‌شده قبلی: ${res.skipped_already_sent} | آماده دانلود: ${res.ready_count}${errNote}`;
 
       const wrap = $("artistPreviewWrap");
       const tbody = $("artistPreviewBody");
@@ -1287,6 +1331,7 @@
         ready: '<span class="pill-ready">✅ آماده دانلود</span>',
         in_backup: '<span class="pill-skip">موجود در بکاپ</span>',
         already_sent: '<span class="pill-skip">ارسال‌شده قبلی</span>',
+        blocked_keyword: '<span style="color:#fcd34d;">🚫 فیلتر کلمه</span>',
       };
       tbody.innerHTML = tracks
         .map(
@@ -1296,7 +1341,7 @@
             <td>${escapeHtml(t.artist_names)}</td>
             <td>${escapeHtml(t.album_name || "-")}</td>
             <td class="mono ltr">${escapeHtml(t.release_date || "-")}</td>
-            <td>${statusText[t.status] || escapeHtml(t.status)}</td>
+            <td>${t.status === "blocked_keyword" && t.matched_keyword ? `<span style="color:#fcd34d;">🚫 ${escapeHtml(t.matched_keyword)}</span>` : (statusText[t.status] || escapeHtml(t.status))}</td>
           </tr>`
         )
         .join("");
@@ -1371,12 +1416,13 @@
       }
       const exclude_backup = $("artistExcludeBackupChk").checked;
       const skip_sent = $("artistSkipSentChk").checked;
+      const exclude_keywords = $("artistExcludeKeywordsChk").checked;
       $("artistDiscoverySummary").textContent = "در حال جستجوی دیسکوگرافی آرتیست‌ها...";
       try {
         const disc = await api("/api/artists/discover", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ artists, recent_days: recentDays, exclude_backup, skip_sent }),
+          body: JSON.stringify({ artists, recent_days: recentDays, exclude_backup, skip_sent, exclude_keywords }),
         });
         renderArtistDiscovery(disc);
         await loadArtistQueue();
@@ -1388,7 +1434,7 @@
           await api("/api/artists/start", {
             method: "POST",
             headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ artists, recent_days: recentDays, exclude_backup, skip_sent, limit }),
+            body: JSON.stringify({ artists, recent_days: recentDays, exclude_backup, skip_sent, exclude_keywords, limit }),
           });
           showToast(`دانلود و ارسال ${disc.ready_count} آهنگ جدید شروع شد.`);
           await refreshStatus();

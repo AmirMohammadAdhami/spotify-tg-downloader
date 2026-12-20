@@ -11,7 +11,7 @@ from typing import Callable
 
 from app.backup_matcher import parse_backup_csv_file
 from app.config import ConfigManager
-from app.csv_parser import TrackItem, filter_tracks, parse_csv_file
+from app.csv_parser import TrackItem, filter_tracks, find_blocked_keyword, parse_csv_file
 from app.db import StateDB
 from app.downloader import DownloadedAudio, DownloadError, download_and_prepare_track
 from app.telegram_sender import (
@@ -34,6 +34,7 @@ class JobFilterOptions:
     search: str = ""
     skip_sent: bool = True
     exclude_backup: bool = True
+    exclude_keywords: bool = True
     mode: str = "csv"  # "csv", "retry_failed", or "artist"
 
 
@@ -184,6 +185,17 @@ class JobWorker:
                     skipped_count += len(tracks) - len(filtered_tracks)
                     tracks = filtered_tracks
 
+                if options.exclude_keywords:
+                    kws = settings.get_blocked_keywords_list()
+                    if kws:
+                        filtered_kw = [
+                            t
+                            for t in tracks
+                            if not find_blocked_keyword(f"{t.track_name} {t.album_name}", kws)
+                        ]
+                        skipped_count += len(tracks) - len(filtered_kw)
+                        tracks = filtered_kw
+
                 if options.limit and options.limit > 0:
                     tracks = tracks[: options.limit]
                 if not tracks:
@@ -314,12 +326,18 @@ class JobWorker:
         settings = self.config.get_settings()
         available_cookies = self.config.active_cookies_paths()
 
+        dl_kwargs: dict = {
+            "temp_root": self.config.temp_dir,
+            "bitrate": settings.audio_bitrate,
+        }
+        if self._downloader_fn is download_and_prepare_track:
+            dl_kwargs["blocked_keywords"] = settings.get_blocked_keywords_list()
+
         if not available_cookies:
             audio = self._downloader_fn(
                 item,
-                temp_root=self.config.temp_dir,
-                bitrate=settings.audio_bitrate,
                 cookies_path=None,
+                **dl_kwargs,
             )
             if self._stop_event.is_set():
                 audio.cleanup()
@@ -337,9 +355,8 @@ class JobWorker:
             try:
                 audio = self._downloader_fn(
                     item,
-                    temp_root=self.config.temp_dir,
-                    bitrate=settings.audio_bitrate,
                     cookies_path=cookie_path,
+                    **dl_kwargs,
                 )
                 if self._stop_event.is_set():
                     audio.cleanup()

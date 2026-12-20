@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import csv
 import io
+import re
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Iterable
@@ -72,6 +73,40 @@ class TrackItem:
             raw_row=dict(data.get("raw_row") or {}),
             cover_url=str(data.get("cover_url") or ""),
         )
+
+
+def parse_blocked_keywords(raw: str) -> list[str]:
+    """Parse comma/newline/semicolon-separated blocked keywords into a deduplicated lowercase list."""
+    parts = re.split(r"[,،;\n\r]+", raw or "")
+    out: list[str] = []
+    seen: set[str] = set()
+    for p in parts:
+        kw = re.sub(r"\s+", " ", p).strip().lower()
+        if kw and kw not in seen:
+            seen.add(kw)
+            out.append(kw)
+    return out
+
+
+_ASCII_KW_RE = re.compile(r"^[a-z0-9 _-]+$")
+
+
+def find_blocked_keyword(text: str, keywords: list[str]) -> str | None:
+    """Return the first blocked keyword matched in text, or None."""
+    if not text or not keywords:
+        return None
+    low = text.lower()
+    for kw in keywords:
+        k = kw.strip().lower()
+        if not k:
+            continue
+        if _ASCII_KW_RE.match(k):
+            if re.search(rf"(?<![a-z0-9]){re.escape(k)}(?![a-z0-9])", low):
+                return kw
+        else:
+            if k in low:
+                return kw
+    return None
 
 
 def _pick_column(row: dict[str, str], candidates: tuple[str, ...]) -> str:

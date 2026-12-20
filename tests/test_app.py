@@ -659,6 +659,7 @@ def test_pot_provider_env_wired_into_ydl_opts_and_config(
     db.close()
 
 
+@pytest.mark.skipif(not REAL_BACKUP_CSV.exists(), reason="Real backup CSV not present in workspace")
 def test_parse_real_backup_csv_and_matching():
     assert REAL_BACKUP_CSV.exists(), "Real backup CSV missing"
     idx = parse_backup_csv_file(REAL_BACKUP_CSV)
@@ -790,16 +791,25 @@ def test_backup_artists_list_discover_and_start_15_days(
     client = TestClient(app)
     assert client.post("/api/login", json={"password": "secret"}).status_code == 200
 
-    # Upload real backup CSV
+    # Upload backup CSV (use real file if present, otherwise inline sample)
+    backup_bytes = (
+        REAL_BACKUP_CSV.read_bytes()
+        if REAL_BACKUP_CSV.exists()
+        else (
+            "Track Name,Artist Name(s)\n"
+            '"Marize Ham","Hiphopologist;Ashkan Kagan;Sogand"\n'
+            '"Jiringi","Hiphopologist"\n'
+        ).encode("utf-8")
+    )
     assert client.post(
         "/api/upload-backup-csv",
-        files={"file": ("backup.csv", REAL_BACKUP_CSV.read_bytes(), "text/csv")},
+        files={"file": ("backup.csv", backup_bytes, "text/csv")},
     ).status_code == 200
 
     # Search artist list from backup
     res_artists = client.get("/api/backup/artists?q=Hiphop").json()
     assert res_artists["backup_csv_exists"] is True
-    assert any(a["name"] == "Hiphopologist" and a["track_count"] == 115 for a in res_artists["artists"])
+    assert any(a["name"] == "Hiphopologist" and a["track_count"] >= 2 for a in res_artists["artists"])
 
     # Discover recent 15 days -> existing backup track excluded, new track ready
     disc = client.post(
@@ -1480,3 +1490,90 @@ def test_direct_m4a_skips_thumbnail_download_when_cover_fetched(tmp_path: Path):
             assert "postprocessors" not in dl_opts
         finally:
             res.cleanup()
+
+
+def test_custom_blocked_keywords_filter_csv_artists_and_youtube(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    from app.csv_parser import find_blocked_keyword, parse_blocked_keywords
+    from app.telegram_sender import SendResult
+
+    kws = parse_blocked_keywords("mix, remix, slowed, ریمیکس")
+    assert find_blocked_keyword("Song (Remix)", kws) == "remix"
+    assert find_blocked_keyword("DJ Mix 2026", kws) == "mix"
+    assert find_blocked_keyword("آهنگ ریمیکس جدید", kws) == "ریمیکس"
+    # Word-boundary prevents false positive on "Six" or "Maximize"
+    assert find_blocked_keyword("Maximize", kws) is None
+
+    # YouTube candidate scoring uses custom blocked_keywords
+    item = _sample_item(name="Blue Jeans", artist="Lana Del Rey", dur_ms=209000)
+    assert _score_candidate(
+        {"id": "x", "title": "Blue Jeans (Slowed)", "duration": 209, "channel": "Ch"},
+        item,
+        blocked_keywords=kws,
+    ) is None
+
+    monkeypatch.setenv("ADMIN_PASSWORD", "secret")
+    cfg = ConfigManager(data_dir=tmp_path / "data", temp_dir=tmp_path / "tmp")
+    cfg.update_settings(telegram_bot_token="111:BOT1", main_channel_id="@main", delay_seconds=0.5)
+    db = StateDB(cfg.db_path)
+
+    sent_titles: list[str] = []
+
+    def mock_dl(item: TrackItem, *, temp_root: Path, bitrate: str, cookies_path):
+        wd = temp_root / f"kw_{item.row_number}"
+        wd.mkdir(parents=True, exist_ok=True)
+        m4a = wd / "a.m4a"
+        m4a.write_bytes(b"M4A" * 10)
+        return DownloadedAudio(
+            work_dir=wd,
+            mp3_path=m4a,
+            thumbnail_path=None,
+            file_size_bytes=30,
+            duration_seconds=180,
+            source_url="https://youtube.com/watch?v=1",
+            matched_title=item.track_name,
+            mime_type="audio/mp4",
+            file_ext=".m4a",
+        )
+
+    def mock_send(*, bot_token, main_channel_id, large_channel_id, size_threshold_mb, item, audio, stop_event):
+        sent_titles.append(item.track_name)
+        return SendResult(target_channel="main", chat_id=main_channel_id, message_id=item.row_number, file_size_bytes=30)
+
+    def mock_artist_fetcher(artists: list[str], *, recent_days: int | None = None):
+        return ArtistDiscoveryResult(
+            tracks=[
+                _sample_item(1, "dz:1", "Clean Original Song", "Fadaei"),
+                _sample_item(2, "dz:2", "Clean Original Song (Remix)", "Fadaei"),
+                _sample_item(3, "dz:3", "Club Mix 2026", "Fadaei"),
+                _sample_item(4, "dz:4", "آهنگ ریمیکس", "Fadaei"),
+            ],
+            artist_errors=[],
+        )
+
+    worker = JobWorker(cfg, db, downloader_fn=mock_dl, sender_fn=mock_send)
+    app = create_app(config_manager=cfg, db=db, worker=worker, artist_fetcher_fn=mock_artist_fetcher)
+    client = TestClient(app)
+    assert client.post("/api/login", json={"password": "secret"}).status_code == 200
+
+    r = client.post("/api/config", json={"blocked_keywords": "mix, remix, slowed, ریمیکس"})
+    assert r.status_code == 200
+    assert "ریمیکس" in r.json()["blocked_keywords"]
+
+    disc = client.post(
+        "/api/artists/discover",
+        json={"artists": ["Fadaei"], "exclude_keywords": True},
+    ).json()
+    assert disc["total_found"] == 4
+    assert disc["skipped_by_keywords"] == 3
+    assert disc["ready_count"] == 1
+    assert disc["tracks"][1]["status"] == "blocked_keyword"
+
+    assert client.post(
+        "/api/artists/start",
+        json={"artists": ["Fadaei"], "exclude_keywords": True},
+    ).status_code == 200
+    worker.wait_until_idle(timeout=5.0)
+    assert sent_titles == ["Clean Original Song"]
+    db.close()

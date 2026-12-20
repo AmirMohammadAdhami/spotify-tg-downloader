@@ -20,7 +20,13 @@ from pydantic import BaseModel, Field
 from app.artist_fetcher import ArtistDiscoveryResult, fetch_artists_tracks
 from app.backup_matcher import BackupIndex, parse_backup_csv_bytes, parse_backup_csv_file
 from app.config import ConfigManager
-from app.csv_parser import TrackItem, filter_tracks, parse_csv_bytes, parse_csv_file
+from app.csv_parser import (
+    TrackItem,
+    filter_tracks,
+    find_blocked_keyword,
+    parse_csv_bytes,
+    parse_csv_file,
+)
 from app.db import StateDB
 from app.telegram_sender import TelegramConfigError, test_telegram_setup
 from app.worker import JobFilterOptions, JobWorker
@@ -49,6 +55,7 @@ class ConfigUpdateRequest(BaseModel):
     size_threshold_mb: float | None = Field(default=None, ge=1.0, le=48.0)
     download_workers: int | None = Field(default=None, ge=1, le=6)
     cookies_enabled: bool | None = None
+    blocked_keywords: str | None = None
 
 
 class TelegramTestRequest(BaseModel):
@@ -67,6 +74,7 @@ class StartJobRequest(BaseModel):
     search: str = ""
     skip_sent: bool = True
     exclude_backup: bool = True
+    exclude_keywords: bool = True
 
 
 class RetryFailedRequest(BaseModel):
@@ -78,6 +86,7 @@ class ArtistDiscoverRequest(BaseModel):
     recent_days: int | None = Field(default=None, ge=1, le=3650)
     exclude_backup: bool = True
     skip_sent: bool = True
+    exclude_keywords: bool = True
 
 
 class ArtistStartRequest(ArtistDiscoverRequest):
@@ -236,6 +245,7 @@ def create_app(
             size_threshold_mb=body.size_threshold_mb,
             download_workers=body.download_workers,
             cookies_enabled=body.cookies_enabled,
+            blocked_keywords=body.blocked_keywords,
         )
         state_db.add_log("INFO", "تنظیمات ذخیره شد.")
         job_worker.notify_settings_changed()
@@ -338,6 +348,7 @@ def create_app(
         search: str = Query(default=""),
         skip_sent: bool = Query(default=True),
         exclude_backup: bool = Query(default=True),
+        exclude_keywords: bool = Query(default=True),
     ) -> dict[str, Any]:
         if not cfg.csv_path.exists():
             return {
@@ -346,6 +357,7 @@ def create_app(
                 "matched_range_search": 0,
                 "skipped_already_sent": 0,
                 "skipped_in_backup": 0,
+                "skipped_by_keywords": 0,
                 "ready_to_send": 0,
                 "sample": [],
             }
@@ -368,6 +380,18 @@ def create_app(
                 skipped_in_backup = len(pending) - len(filtered)
                 pending = filtered
 
+        skipped_by_keywords = 0
+        if exclude_keywords:
+            kws = cfg.get_settings().get_blocked_keywords_list()
+            if kws:
+                filtered_kw = [
+                    t
+                    for t in pending
+                    if not find_blocked_keyword(f"{t.track_name} {t.album_name}", kws)
+                ]
+                skipped_by_keywords = len(pending) - len(filtered_kw)
+                pending = filtered_kw
+
         if limit is not None and limit > 0:
             pending = pending[:limit]
 
@@ -377,6 +401,7 @@ def create_app(
             "matched_range_search": preview.matched_range_search,
             "skipped_already_sent": preview.skipped_already_sent,
             "skipped_in_backup": skipped_in_backup,
+            "skipped_by_keywords": skipped_by_keywords,
             "ready_to_send": len(pending),
             "sample": [
                 {
@@ -450,14 +475,17 @@ def create_app(
         *,
         exclude_backup: bool,
         skip_sent: bool,
-    ) -> tuple[list[TrackItem], int, int, list[dict[str, Any]]]:
+        exclude_keywords: bool = True,
+    ) -> tuple[list[TrackItem], int, int, int, list[dict[str, Any]]]:
         backup_idx = _load_backup_index() if exclude_backup else None
         sent_uris = state_db.get_sent_uris() if skip_sent else set()
         sent_idx = state_db.get_sent_backup_index() if skip_sent else None
+        kws = cfg.get_settings().get_blocked_keywords_list() if exclude_keywords else []
 
         ready_tracks: list[TrackItem] = []
         skipped_in_backup = 0
         skipped_already_sent = 0
+        skipped_by_keywords = 0
         items_preview: list[dict[str, Any]] = []
 
         for t in tracks:
@@ -466,12 +494,20 @@ def create_app(
                 (t.track_uri in sent_uris)
                 or (sent_idx is not None and sent_idx.contains_item(t))
             )
+            matched_kw = (
+                find_blocked_keyword(f"{t.track_name} {t.album_name}", kws)
+                if kws
+                else None
+            )
             if in_backup:
                 skipped_in_backup += 1
                 st = "in_backup"
             elif already_sent:
                 skipped_already_sent += 1
                 st = "already_sent"
+            elif matched_kw:
+                skipped_by_keywords += 1
+                st = "blocked_keyword"
             else:
                 ready_tracks.append(t)
                 st = "ready"
@@ -485,9 +521,16 @@ def create_app(
                     "release_date": t.release_date,
                     "duration_seconds": t.duration_seconds,
                     "status": st,
+                    "matched_keyword": matched_kw or "",
                 }
             )
-        return ready_tracks, skipped_in_backup, skipped_already_sent, items_preview
+        return (
+            ready_tracks,
+            skipped_in_backup,
+            skipped_already_sent,
+            skipped_by_keywords,
+            items_preview,
+        )
 
     def _save_artist_queue(
         *,
@@ -546,10 +589,17 @@ def create_app(
             tracks=disc.tracks,
         )
 
-        ready_tracks, skipped_in_backup, skipped_already_sent, items_preview = _evaluate_artist_tracks(
+        (
+            ready_tracks,
+            skipped_in_backup,
+            skipped_already_sent,
+            skipped_by_keywords,
+            items_preview,
+        ) = _evaluate_artist_tracks(
             disc.tracks,
             exclude_backup=body.exclude_backup,
             skip_sent=body.skip_sent,
+            exclude_keywords=body.exclude_keywords,
         )
 
         backup_mtime = cfg.backup_csv_path.stat().st_mtime if cfg.backup_csv_path.exists() else 0.0
@@ -558,19 +608,22 @@ def create_app(
             body.recent_days,
             body.exclude_backup,
             body.skip_sent,
+            body.exclude_keywords,
+            cfg.get_settings().blocked_keywords,
             backup_mtime,
         )
         app.state.last_artist_discovery = {
             "key": cache_key,
             "ready_tracks": ready_tracks,
             "total_found": len(disc.tracks),
-            "skipped_total": skipped_in_backup + skipped_already_sent,
+            "skipped_total": skipped_in_backup + skipped_already_sent + skipped_by_keywords,
         }
 
         return {
             "total_found": len(disc.tracks),
             "skipped_in_backup": skipped_in_backup,
             "skipped_already_sent": skipped_already_sent,
+            "skipped_by_keywords": skipped_by_keywords,
             "ready_count": len(ready_tracks),
             "artist_errors": disc.artist_errors,
             "tracks": items_preview[:300],
@@ -585,10 +638,17 @@ def create_app(
         saved = _load_artist_queue()
         if not saved:
             return {"exists": False}
-        ready_tracks, skipped_in_backup, skipped_already_sent, items_preview = _evaluate_artist_tracks(
+        (
+            ready_tracks,
+            skipped_in_backup,
+            skipped_already_sent,
+            skipped_by_keywords,
+            items_preview,
+        ) = _evaluate_artist_tracks(
             saved["tracks"],
             exclude_backup=saved["exclude_backup"],
             skip_sent=saved["skip_sent"],
+            exclude_keywords=True,
         )
         return {
             "exists": True,
@@ -600,6 +660,7 @@ def create_app(
             "total_found": len(saved["tracks"]),
             "skipped_in_backup": skipped_in_backup,
             "skipped_already_sent": skipped_already_sent,
+            "skipped_by_keywords": skipped_by_keywords,
             "ready_count": len(ready_tracks),
             "tracks": items_preview[:300],
         }
@@ -609,15 +670,22 @@ def create_app(
         saved = _load_artist_queue()
         if not saved:
             raise HTTPException(status_code=404, detail="صف ذخیره‌شده‌ای برای آرتیست‌ها وجود ندارد.")
-        ready_tracks, skipped_in_backup, skipped_already_sent, _ = _evaluate_artist_tracks(
+        (
+            ready_tracks,
+            skipped_in_backup,
+            skipped_already_sent,
+            skipped_by_keywords,
+            _,
+        ) = _evaluate_artist_tracks(
             saved["tracks"],
             exclude_backup=saved["exclude_backup"],
             skip_sent=saved["skip_sent"],
+            exclude_keywords=True,
         )
         if not ready_tracks:
             raise HTTPException(
                 status_code=400,
-                detail="تمام آهنگ‌های این صف قبلاً ارسال شده‌اند یا در بکاپ هستند.",
+                detail="تمام آهنگ‌های این صف قبلاً ارسال شده‌اند یا فیلتر شده‌اند.",
             )
         try:
             return job_worker.start(
@@ -625,11 +693,12 @@ def create_app(
                     limit=body.limit if body else None,
                     skip_sent=saved["skip_sent"],
                     exclude_backup=saved["exclude_backup"],
+                    exclude_keywords=True,
                     mode="artist",
                 ),
                 custom_tracks=ready_tracks,
                 custom_matched=len(saved["tracks"]),
-                custom_skipped=skipped_in_backup + skipped_already_sent,
+                custom_skipped=skipped_in_backup + skipped_already_sent + skipped_by_keywords,
             )
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -653,6 +722,8 @@ def create_app(
             body.recent_days,
             body.exclude_backup,
             body.skip_sent,
+            body.exclude_keywords,
+            cfg.get_settings().blocked_keywords,
             backup_mtime,
         )
         cached = app.state.last_artist_discovery
@@ -665,7 +736,11 @@ def create_app(
             cached = app.state.last_artist_discovery
             ready_tracks = cached["ready_tracks"] if cached else []
             total_found = res["total_found"]
-            skipped_total = res["skipped_in_backup"] + res["skipped_already_sent"]
+            skipped_total = (
+                res["skipped_in_backup"]
+                + res["skipped_already_sent"]
+                + res.get("skipped_by_keywords", 0)
+            )
 
         if not ready_tracks:
             raise HTTPException(
@@ -679,6 +754,7 @@ def create_app(
                     limit=body.limit,
                     skip_sent=body.skip_sent,
                     exclude_backup=body.exclude_backup,
+                    exclude_keywords=body.exclude_keywords,
                     mode="artist",
                 ),
                 custom_tracks=ready_tracks,
@@ -759,6 +835,7 @@ def create_app(
                     search=body.search,
                     skip_sent=body.skip_sent,
                     exclude_backup=body.exclude_backup,
+                    exclude_keywords=body.exclude_keywords,
                     mode="csv",
                 )
             )

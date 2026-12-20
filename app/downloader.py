@@ -19,7 +19,7 @@ from mutagen.mp3 import MP3
 from mutagen.mp4 import MP4, MP4Cover
 from PIL import Image
 
-from app.csv_parser import TrackItem
+from app.csv_parser import TrackItem, find_blocked_keyword
 
 logger = logging.getLogger(__name__)
 
@@ -82,7 +82,11 @@ def _strip_parentheticals(text: str) -> str:
     return re.sub(r"\s+", " ", cleaned).strip()
 
 
-def _score_candidate(entry: dict[str, Any], item: TrackItem) -> float | None:
+def _score_candidate(
+    entry: dict[str, Any],
+    item: TrackItem,
+    blocked_keywords: list[str] | None = None,
+) -> float | None:
     """Score a yt-dlp search result entry against Spotify track metadata."""
     if not entry:
         return None
@@ -122,8 +126,14 @@ def _score_candidate(entry: dict[str, Any], item: TrackItem) -> float | None:
     primary_artist_lower = item.primary_artist.lower()
     expected_context = f"{track_lower} {album_lower}"
 
-    # Hard-reject mix/mixed/remix titles unless the expected track/album itself is one
-    if REJECT_TITLE_MIX_RE.search(title_lower) and not REJECT_TITLE_MIX_RE.search(expected_context):
+    # Hard-reject titles matching user's blocked keywords (or default mix/remix list)
+    # unless the expected track/album itself explicitly contains that keyword.
+    if blocked_keywords is not None:
+        if find_blocked_keyword(title, blocked_keywords) and not find_blocked_keyword(
+            expected_context, blocked_keywords
+        ):
+            return None
+    elif REJECT_TITLE_MIX_RE.search(title_lower) and not REJECT_TITLE_MIX_RE.search(expected_context):
         return None
 
     if track_lower and track_lower in title_lower:
@@ -142,13 +152,17 @@ def _score_candidate(entry: dict[str, Any], item: TrackItem) -> float | None:
     return score
 
 
-def _pick_best_candidate(entries: list[dict[str, Any]], item: TrackItem) -> dict[str, Any] | None:
+def _pick_best_candidate(
+    entries: list[dict[str, Any]],
+    item: TrackItem,
+    blocked_keywords: list[str] | None = None,
+) -> dict[str, Any] | None:
     best_entry: dict[str, Any] | None = None
     best_score = float("-inf")
     for entry in entries:
         if not isinstance(entry, dict):
             continue
-        sc = _score_candidate(entry, item)
+        sc = _score_candidate(entry, item, blocked_keywords=blocked_keywords)
         if sc is not None and sc > best_score:
             best_score = sc
             best_entry = entry
@@ -165,7 +179,11 @@ def _apply_pot_provider_opts(ydl_opts: dict[str, Any]) -> dict[str, Any]:
     return ydl_opts
 
 
-def _search_youtube(item: TrackItem, cookies_path: Path | None) -> dict[str, Any]:
+def _search_youtube(
+    item: TrackItem,
+    cookies_path: Path | None,
+    blocked_keywords: list[str] | None = None,
+) -> dict[str, Any]:
     """Search YouTube via yt-dlp without downloading and pick best candidate."""
     artists_clean = _clean_query_text(item.artist_names)
     primary_artist = item.primary_artist
@@ -197,7 +215,7 @@ def _search_youtube(item: TrackItem, cookies_path: Path | None) -> dict[str, Any
             with yt_dlp.YoutubeDL(ydl_opts) as ydl:
                 info = ydl.extract_info(query, download=False)
             entries = (info or {}).get("entries") or []
-            best = _pick_best_candidate(list(entries), item)
+            best = _pick_best_candidate(list(entries), item, blocked_keywords=blocked_keywords)
             if best:
                 return best
         except Exception as exc:
@@ -394,6 +412,7 @@ def download_and_prepare_track(
     temp_root: Path,
     bitrate: str = "m4a",
     cookies_path: Path | None = None,
+    blocked_keywords: list[str] | None = None,
 ) -> DownloadedAudio:
     """Search, download (direct M4A or converted MP3), tag, and prepare a track for Telegram upload."""
     work_dir = temp_root / f"trk_{item.row_number}_{uuid.uuid4().hex[:8]}"
@@ -419,7 +438,7 @@ def download_and_prepare_track(
         elif _fetch_spotify_cover(item.track_id, spotify_cover_raw):
             raw_cover = spotify_cover_raw
 
-        candidate = _search_youtube(item, search_cookies)
+        candidate = _search_youtube(item, search_cookies, blocked_keywords=blocked_keywords)
         video_id = candidate.get("id") or ""
         video_url = candidate.get("url") or (
             f"https://www.youtube.com/watch?v={video_id}" if video_id else ""

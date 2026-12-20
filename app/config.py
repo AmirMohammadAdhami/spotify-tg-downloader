@@ -10,6 +10,8 @@ import threading
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
+from app.csv_parser import parse_blocked_keywords
+
 
 DEFAULT_DATA_DIR = Path(os.environ.get("DATA_DIR", "./data")).resolve()
 DEFAULT_TEMP_DIR = Path(
@@ -22,6 +24,9 @@ def _mask_token(token: str) -> str:
     if len(t) > 10:
         return f"{t[:6]}...{t[-4:]}"
     return "***" if t else ""
+
+
+DEFAULT_BLOCKED_KEYWORDS = "mix, mixed, remix, remixed, remixes, megamix, mashup, medley"
 
 
 @dataclass
@@ -39,8 +44,12 @@ class AppSettings:
     size_threshold_mb: float = 20.0
     download_workers: int = 3
     cookies_enabled: bool = True
+    blocked_keywords: str = DEFAULT_BLOCKED_KEYWORDS
     csv_filename: str = ""
     backup_csv_filename: str = ""
+
+    def get_blocked_keywords_list(self) -> list[str]:
+        return parse_blocked_keywords(self.blocked_keywords)
 
     def get_bot_tokens(self) -> list[str]:
         """Return deduplicated list of configured non-empty bot tokens (up to 3)."""
@@ -82,6 +91,7 @@ class AppSettings:
             "cookies_enabled": self.cookies_enabled,
             "cookies_exists": any(slots),
             "cookie_slots": slots,
+            "blocked_keywords": self.blocked_keywords,
             "csv_filename": self.csv_filename,
             "csv_exists": csv_exists,
             "backup_csv_filename": self.backup_csv_filename,
@@ -145,6 +155,7 @@ class ConfigManager:
             size_threshold_mb=max(1.0, min(48.0, threshold)),
             download_workers=max(1, min(6, workers)),
             cookies_enabled=True,
+            blocked_keywords=os.environ.get("BLOCKED_KEYWORDS", DEFAULT_BLOCKED_KEYWORDS).strip(),
             csv_filename="",
             backup_csv_filename="",
         )
@@ -201,6 +212,9 @@ class ConfigManager:
             size_threshold_mb=max(1.0, min(48.0, threshold)),
             download_workers=max(1, min(6, workers)),
             cookies_enabled=bool(raw.get("cookies_enabled", defaults.cookies_enabled)),
+            blocked_keywords=str(
+                raw.get("blocked_keywords") if raw.get("blocked_keywords") is not None else defaults.blocked_keywords
+            ).strip(),
             csv_filename=str(raw.get("csv_filename", "")).strip(),
             backup_csv_filename=str(raw.get("backup_csv_filename", "")).strip(),
         )
@@ -259,6 +273,8 @@ class ConfigManager:
                     pass
             if "cookies_enabled" in updates and updates["cookies_enabled"] is not None:
                 current["cookies_enabled"] = bool(updates["cookies_enabled"])
+            if "blocked_keywords" in updates and updates["blocked_keywords"] is not None:
+                current["blocked_keywords"] = str(updates["blocked_keywords"]).strip()
             if "csv_filename" in updates and updates["csv_filename"] is not None:
                 current["csv_filename"] = str(updates["csv_filename"]).strip()
             if "backup_csv_filename" in updates and updates["backup_csv_filename"] is not None:
