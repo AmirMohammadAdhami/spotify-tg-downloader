@@ -159,15 +159,27 @@ def _deezer_get(
     stop_event: threading.Event | None = None,
 ) -> dict[str, Any]:
     url = path_or_url if path_or_url.startswith("http") else f"{DEEZER_BASE}{path_or_url}"
-    for attempt in range(4):
+    last_err: Exception | None = None
+    for attempt in range(5):
         if limiter and not limiter.wait(stop_event):
             raise ArtistFetchError("Stopped by user.")
         if stop_event and stop_event.is_set():
             raise ArtistFetchError("Stopped by user.")
 
-        resp = client.get(url, params=params)
-        if resp.status_code == 429:
-            wait_s = min(8.0, 1.5 * (attempt + 1))
+        try:
+            resp = client.get(url, params=params)
+        except (httpx.TimeoutException, httpx.TransportError) as exc:
+            last_err = exc
+            wait_s = min(8.0, 1.0 * (attempt + 1))
+            if stop_event:
+                if stop_event.wait(timeout=wait_s):
+                    raise ArtistFetchError("Stopped by user.")
+            else:
+                time.sleep(wait_s)
+            continue
+
+        if resp.status_code in (429, 500, 502, 503, 504):
+            wait_s = min(10.0, 1.5 * (attempt + 1))
             if stop_event:
                 if stop_event.wait(timeout=wait_s):
                     raise ArtistFetchError("Stopped by user.")
@@ -177,16 +189,20 @@ def _deezer_get(
         resp.raise_for_status()
         data = resp.json()
         err = data.get("error")
-        if isinstance(err, dict) and err.get("code") == 4:
-            # Deezer Quota limit exceeded -> backoff
-            wait_s = min(8.0, 1.5 * (attempt + 1))
-            if stop_event:
-                if stop_event.wait(timeout=wait_s):
-                    raise ArtistFetchError("Stopped by user.")
-            else:
-                time.sleep(wait_s)
-            continue
+        if isinstance(err, dict):
+            if err.get("code") == 4:
+                # Deezer Quota limit exceeded -> backoff
+                wait_s = min(10.0, 1.5 * (attempt + 1))
+                if stop_event:
+                    if stop_event.wait(timeout=wait_s):
+                        raise ArtistFetchError("Stopped by user.")
+                else:
+                    time.sleep(wait_s)
+                continue
+            raise ArtistFetchError(str(err.get("message") or f"Deezer API error {err.get('code')}"))
         return data
+    if last_err is not None:
+        raise ArtistFetchError(f"Deezer network error: {last_err}") from last_err
     raise ArtistFetchError("Deezer API rate limit exceeded; please try again shortly.")
 
 
@@ -530,6 +546,7 @@ def fetch_single_artist(
     itunes_limiter: _RateLimiter | None = None,
     id_cache: ArtistIdCache | None = None,
     stop_event: threading.Event | None = None,
+    fallback_on_deezer_error: bool = True,
 ) -> list[TrackItem]:
     """Fetch official tracks for one artist via Deezer with iTunes fallback when absent."""
     name = artist_name.strip()
@@ -552,8 +569,11 @@ def fetch_single_artist(
         deezer_err = exc
         logger.debug("Deezer fetch failed for %s: %s", name, exc)
 
-    # Only fall back to iTunes if Deezer didn't have the artist (not on Deezer quota/stop errors)
-    if deezer_err is None:
+    if stop_event and stop_event.is_set():
+        raise ArtistFetchError("Stopped by user.")
+
+    # Fall back to iTunes when absent on Deezer, or on Deezer error for small batches
+    if deezer_err is None or fallback_on_deezer_error:
         try:
             items = _fetch_itunes_artist_tracks(
                 name,
@@ -565,8 +585,11 @@ def fetch_single_artist(
             if items:
                 return items
         except Exception as exc:
+            if deezer_err is not None:
+                raise ArtistFetchError(f"{name}: Deezer ({deezer_err}); iTunes ({exc})") from exc
             raise ArtistFetchError(f"{name}: iTunes ({exc})") from exc
-        return []
+        if deezer_err is None:
+            return []
 
     raise ArtistFetchError(f"{name}: {deezer_err}")
 
@@ -596,10 +619,12 @@ def fetch_artists_tracks(
     errors: list[str] = []
     id_cache = ArtistIdCache(cache_path)
 
-    # ~8 req/s on Deezer (safely under 50 req/5s), ~1 req/2.5s on iTunes fallback
-    deezer_limiter = _RateLimiter(0.12) if total > 5 else None
-    itunes_limiter = _RateLimiter(2.5) if total > 5 else None
+    # Always rate-limit (~8 req/s on Deezer, under 50 req/5s) even for 1-5 artists,
+    # because full discography scans fire many album-track requests in parallel.
+    deezer_limiter = _RateLimiter(0.12)
+    itunes_limiter = _RateLimiter(2.0)
     max_workers = min(4, total)
+    fallback_on_error = total <= 10
 
     limits = httpx.Limits(max_connections=12, max_keepalive_connections=10)
     with httpx.Client(timeout=12.0, follow_redirects=True, limits=limits) as shared_client:
@@ -618,6 +643,7 @@ def fetch_artists_tracks(
                         itunes_limiter=itunes_limiter,
                         id_cache=id_cache,
                         stop_event=stop_event,
+                        fallback_on_deezer_error=fallback_on_error,
                     )
                     future_map[fut] = name
 

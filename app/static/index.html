@@ -640,6 +640,8 @@
         </div>
       </div>
 
+      <div id="artistErrorsBox" class="hidden" style="background: rgba(239, 68, 68, 0.12); border: 1px solid rgba(239, 68, 68, 0.35); color: #fca5a5; border-radius: 8px; padding: 8px 12px; margin-bottom: 10px; font-size: 12px; white-space: pre-wrap;"></div>
+
       <div id="artistPreviewWrap" class="table-wrap hidden" style="max-height: 250px;">
         <table>
           <thead>
@@ -1324,10 +1326,20 @@
     });
 
     function renderArtistDiscovery(res) {
-      const errNote = res.artist_errors && res.artist_errors.length ? ` | خطاها: ${res.artist_errors.length}` : "";
+      const errs = res.artist_errors || [];
+      const errNote = errs.length ? ` | خطاها: ${errs.length}` : "";
       const kwNote = res.skipped_by_keywords > 0 ? ` | فیلتر کلمات: ${res.skipped_by_keywords}` : "";
       $("artistDiscoverySummary").textContent =
         `پیداشده: ${res.total_found} | در بکاپ: ${res.skipped_in_backup}${kwNote} | ارسال‌شده قبلی: ${res.skipped_already_sent} | آماده دانلود: ${res.ready_count}${errNote}`;
+
+      const errBox = $("artistErrorsBox");
+      if (errs.length) {
+        errBox.textContent = errs.slice(0, 10).join("\n");
+        errBox.classList.remove("hidden");
+      } else {
+        errBox.textContent = "";
+        errBox.classList.add("hidden");
+      }
 
       const wrap = $("artistPreviewWrap");
       const tbody = $("artistPreviewBody");
@@ -1488,6 +1500,8 @@
       const exclude_backup = $("artistExcludeBackupChk").checked;
       const skip_sent = $("artistSkipSentChk").checked;
       const exclude_keywords = $("artistExcludeKeywordsChk").checked;
+      $("artistErrorsBox").classList.add("hidden");
+      $("artistErrorsBox").textContent = "";
       $("artistDiscoverySummary").textContent = "در حال شروع اسکن...";
       try {
         await api("/api/artists/discover/start", {

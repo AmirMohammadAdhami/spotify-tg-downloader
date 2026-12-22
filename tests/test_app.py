@@ -1700,3 +1700,24 @@ def test_artist_id_cache_and_async_discovery_auto_start(
     worker.wait_until_idle(timeout=5.0)
     assert sent_titles == ["Async Recent Song"]
     db.close()
+
+
+def test_small_batch_artist_discovery_falls_back_to_itunes_on_deezer_error(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    from app import artist_fetcher
+
+    def fail_deezer(*args, **kwargs):
+        raise artist_fetcher.ArtistFetchError("Deezer API rate limit exceeded")
+
+    def fake_itunes(name: str, **kwargs):
+        return [_sample_item(1, f"itunes:{name}", f"{name} Song", name)]
+
+    monkeypatch.setattr(artist_fetcher, "_fetch_deezer_artist_tracks", fail_deezer)
+    monkeypatch.setattr(artist_fetcher, "_fetch_itunes_artist_tracks", fake_itunes)
+
+    res = artist_fetcher.fetch_artists_tracks(["Fadaei", "Shayea"], recent_days=None)
+    assert res.artist_errors == []
+    assert [t.track_name for t in res.tracks] == ["Shayea Song", "Fadaei Song"] or {
+        t.track_name for t in res.tracks
+    } == {"Fadaei Song", "Shayea Song"}
